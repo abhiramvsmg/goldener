@@ -1,4 +1,6 @@
-from functools import partial
+import pytest
+
+from goldener.do import GoldDoer, GoldDoerWithTablefrom functools import partial
 
 import pixeltable as pxt
 import pytest
@@ -234,3 +236,23 @@ _IDENTITY_IDX_VECTOR = (
 def test_rejects_idx_vector_label_on_each_table_doer(cls):
     with pytest.raises(ValueError, match=_IDENTITY_IDX_VECTOR):
         _table_doer(cls)(label_key="idx_vector")
+
+
+
+
+
+@pytest.mark.parametrize("value", [None, 1, 10])
+def test_gold_doer_accepts_valid_max_batches(value):
+    assert GoldDoer(max_batches=value).max_batches == value
+
+
+@pytest.mark.parametrize("value", [0, -1, 1.5, True, "3"])
+def test_gold_doer_rejects_invalid_max_batches(value):
+    with pytest.raises(ValueError, match="max_batches must be a positive integer"):
+        GoldDoer(max_batches=value)
+
+
+@pytest.mark.parametrize("value", [0, -1, 1.5, True, "3"])
+def test_gold_doer_with_table_rejects_invalid_max_batches(value):
+    with pytest.raises(ValueError, match="max_batches must be a positive integer"):
+        GoldDoerWithTable("unit_test.table", max_batches=value)
