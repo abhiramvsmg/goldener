@@ -1,28 +1,38 @@
+import sys
 from time import sleep
+from typing import TYPE_CHECKING
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
 
 import torch
-from coreax.kernels import LinearKernel
 from pixeltable import Error
 from sklearn.decomposition import PCA
 
 import pixeltable as pxt
 from torch.utils.data import Dataset
 
+from goldener.distance import DistanceType
 from goldener.pxt_utils import GoldPxtTorchDataset
 from goldener.reduce import GoldSKLearnReductionTool
 from goldener.select import (
     GoldSelector,
     GoldGreedyFarthestPointSelectionTool,
     GoldGreedyKCenterSelectionTool,
-    DistanceType,
 )
 from goldener.select import (
     GoldGreedyClosestPointSelectionTool,
     GoldGreedyKernelPointsSelectionTool,
     GoldZCoreSelectionTool,
+)
+from goldener.torch_utils import collate_keeping_sequences_as_sequences
+
+if TYPE_CHECKING or sys.platform != "win32":
+    from coreax.kernels import LinearKernel
+
+requires_coreax = pytest.mark.skipif(
+    sys.platform == "win32", reason="coreax is not installed on Windows"
 )
 
 
@@ -41,10 +51,68 @@ class DummyDataset(Dataset):
         )
 
 
+@requires_coreax
 class TestGoldSelector:
-    def test_selection_table_creation_from_table(self):
+    def setup_method(self):
+        pxt.drop_dir("unit_test", force=True)
+        pxt.create_dir("unit_test", if_exists="ignore")
+
+    def teardown_method(self):
         pxt.drop_dir("unit_test", force=True)
 
+    def test_distribute_cannot_be_enabled(self):
+        error = "Distributed processing is not implemented for GoldSelector"
+        with pytest.raises(NotImplementedError, match=error):
+            GoldSelector(
+                table_path="unit_test.test_distribute",
+                distribute=True,
+            )
+
+        selector = GoldSelector(table_path="unit_test.test_distribute")
+        assert selector.distribute is False
+
+        with pytest.raises(NotImplementedError, match=error):
+            selector.distribute = True
+        assert selector.distribute is False
+
+    @pytest.mark.parametrize(
+        "kwargs, match",
+        [
+            pytest.param(
+                {"selection_key": "idx"},
+                r"selection_key='idx' collides with the identity column",
+                id="key_is_identity",
+            ),
+            pytest.param(
+                {"selection_key": "vectorized"},
+                r"share the same column name: 'vectorized'",
+                id="duplicate_keys",
+            ),
+            pytest.param(
+                {"to_keep_schema": {"idx_vector": pxt.Int}},
+                r"cannot redefine the identity columns \['idx_vector'\]",
+                id="kept_identity",
+            ),
+        ],
+    )
+    def test_rejects_column_name_collisions(self, kwargs, match):
+        with pytest.raises(ValueError, match=match):
+            GoldSelector(table_path="unit_test.test_collisions", **kwargs)
+
+    def test_collate_fn_defaults_to_collate_keeping_sequences_as_sequences(self):
+        selector = GoldSelector(table_path="unit_test.select_default_collate")
+        assert selector.collate_fn is collate_keeping_sequences_as_sequences
+
+        def custom_collate_fn(batch):
+            return batch
+
+        selector = GoldSelector(
+            table_path="unit_test.select_default_collate",
+            collate_fn=custom_collate_fn,
+        )
+        assert selector.collate_fn is custom_collate_fn
+
+    def test_selection_table_creation_from_table(self):
         src_path = "unit_test.src_table_input"
         desc_path = "unit_test.test_select_from_table"
 
@@ -63,7 +131,6 @@ class TestGoldSelector:
             },
         ]
 
-        pxt.create_dir("unit_test", if_exists="ignore")
         src_table = pxt.create_table(
             src_path, source=source_rows, if_exists="replace_force"
         )
@@ -85,14 +152,8 @@ class TestGoldSelector:
         ]
         assert set(row_indices) == {0, 1}
 
-        pxt.drop_dir("unit_test", force=True)
-
     def test_selection_table_from_table_when_missing_vectorized(self):
-        pxt.drop_dir("unit_test", force=True)
-
         src_path = "unit_test.src_table_invalid"
-        pxt.create_dir("unit_test", if_exists="ignore")
-
         src_table = pxt.create_table(
             src_path,
             source=[{"idx": 0, "notvec": [1, 2, 3]}],
@@ -106,14 +167,8 @@ class TestGoldSelector:
                 select_from=src_table, old_selection_table=None
             )
 
-        pxt.drop_dir("unit_test", force=True)
-
     def test_selection_table_from_table_when_invalid_old(self):
-        pxt.drop_dir("unit_test", force=True)
-
         src_path = "unit_test.src_table_invalid"
-        pxt.create_dir("unit_test", if_exists="ignore")
-
         src_table = pxt.create_table(
             src_path,
             source=[
@@ -131,11 +186,7 @@ class TestGoldSelector:
                 select_from=src_table, old_selection_table=src_table
             )
 
-        pxt.drop_dir("unit_test", force=True)
-
     def test_selection_table_from_dataset(self):
-        pxt.drop_dir("unit_test", force=True)
-
         table_path = "unit_test.test_select_initialize"
 
         sample = {
@@ -162,12 +213,9 @@ class TestGoldSelector:
         ]
         assert set(row_indices) == {0, 1}
 
-        pxt.drop_dir("unit_test", force=True)
-
-    def test_select_in_table_from_dataset(self):
-        pxt.drop_dir("unit_test", force=True)
-
+    def test_select_in_table_from_dataset(self, caplog: pytest.LogCaptureFixture):
         table_path = "unit_test.test_select_from_dataset"
+        caplog.set_level("INFO", logger="goldener.select")
 
         dataset = DummyDataset(
             [{"vectorized": torch.rand(5), "idx": idx} for idx in range(100)]
@@ -180,6 +228,12 @@ class TestGoldSelector:
         selection_table = selector.select_in_table(
             dataset, select_size=10, value="train"
         )
+        assert any(
+            "Starting coresubset selection for value 'train' with target count"
+            in message
+            for message in caplog.messages
+        )
+        assert all("label 'None'" not in message for message in caplog.messages)
 
         assert selection_table.count() == 100
         assert (
@@ -192,11 +246,7 @@ class TestGoldSelector:
         # validate running with already filled work
         selector.select_in_table(dataset, select_size=10, value="train")
 
-        pxt.drop_dir("unit_test", force=True)
-
     def test_select_in_table_with_new_idx_vector(self):
-        pxt.drop_dir("unit_test", force=True)
-
         table_path = "unit_test.test_select_from_dataset"
 
         dataset = DummyDataset(
@@ -234,11 +284,47 @@ class TestGoldSelector:
         assert len(selected_indices_2) == 20
         assert selected_indices_1.issubset(selected_indices_2)
 
-        pxt.drop_dir("unit_test", force=True)
+    def test_select_in_table_with_invalid_restriction_idx_key(self):
+        table_path = "unit_test.test_select_invalid_restriction_idx_key"
+        selector = GoldSelector(table_path=table_path)
+
+        with pytest.raises(
+            ValueError,
+            match="restriction_idx_key must be either 'idx' or 'idx_vector'",
+        ):
+            selector.select_in_table(
+                DummyDataset([]),
+                select_size=1,
+                value="train",
+                restrict_to={0},
+                restriction_idx_key="invalid",
+            )
+
+        with pytest.raises(Error):
+            pxt.get_table(table_path)
+
+    def test_select_in_table_with_valid_restriction_idx_key(self):
+        table_path = "unit_test.test_select_restrict_idx"
+        dataset = DummyDataset(
+            [{"vectorized": torch.rand(5), "idx": idx} for idx in range(10)]
+        )
+        selector = GoldSelector(table_path=table_path, batch_size=5)
+
+        selection_table = selector.select_in_table(
+            dataset,
+            select_size=2,
+            value="train",
+            restrict_to={2, 5, 7},
+            restriction_idx_key="idx",
+        )
+
+        selected = selection_table.where(
+            selection_table[selector.selection_key] == "train"
+        ).collect()
+        assert len(selected) == 2
+        assert {row["idx"] for row in selected} <= {2, 5, 7}
 
     def test_select_in_table_with_wrong_size(self):
-        pxt.drop_dir("unit_test", force=True)
-
         table_path = "unit_test.test_select_from_dataset"
 
         dataset = DummyDataset(
@@ -257,11 +343,7 @@ class TestGoldSelector:
         with pytest.raises(ValueError, match="select_size must be a positive integer"):
             selector.select_in_table(dataset, select_size=0, value="train")
 
-        pxt.drop_dir("unit_test", force=True)
-
     def test_select_in_table_from_dataset_with_ratio(self):
-        pxt.drop_dir("unit_test", force=True)
-
         table_path = "unit_test.test_select_from_dataset"
 
         dataset = DummyDataset(
@@ -284,11 +366,7 @@ class TestGoldSelector:
             == 10
         )
 
-        pxt.drop_dir("unit_test", force=True)
-
     def test_select_in_table_from_dataset_with_small_ratio(self):
-        pxt.drop_dir("unit_test", force=True)
-
         table_path = "unit_test.test_select_from_dataset"
 
         dataset = DummyDataset(
@@ -311,11 +389,7 @@ class TestGoldSelector:
             == 1
         )
 
-        pxt.drop_dir("unit_test", force=True)
-
     def test_select_in_table_from_dataset_with_class(self):
-        pxt.drop_dir("unit_test", force=True)
-
         table_path = "unit_test.test_select_from_dataset"
 
         dataset = DummyDataset(
@@ -370,11 +444,7 @@ class TestGoldSelector:
             == 50
         )
 
-        pxt.drop_dir("unit_test", force=True)
-
     def test_select_in_table_from_dataset_with_excluded_labels(self):
-        pxt.drop_dir("unit_test", force=True)
-
         table_path = "unit_test.test_select_from_dataset"
 
         dataset = DummyDataset(
@@ -407,8 +477,6 @@ class TestGoldSelector:
         for row in selection_table.collect():
             assert row["label"] == "kept"
 
-        pxt.drop_dir("unit_test", force=True)
-
     def test_select_with_exclude_labels_without_label_key_raises(self):
         with pytest.raises(
             ValueError,
@@ -420,8 +488,6 @@ class TestGoldSelector:
             )
 
     def test_select_in_table_with_chunk(self):
-        pxt.drop_dir("unit_test", force=True)
-
         table_path = "unit_test.test_select_chunk"
 
         dataset = DummyDataset(
@@ -452,11 +518,7 @@ class TestGoldSelector:
             == 10
         )
 
-        pxt.drop_dir("unit_test", force=True)
-
     def test_select_in_table_with_reducer(self):
-        pxt.drop_dir("unit_test", force=True)
-
         table_path = "unit_test.test_select_reducer"
 
         dataset = DummyDataset(
@@ -482,11 +544,7 @@ class TestGoldSelector:
             == 10
         )
 
-        pxt.drop_dir("unit_test", force=True)
-
     def test_select_in_table_with_max_batches(self):
-        pxt.drop_dir("unit_test", force=True)
-
         table_path = "unit_test.test_select_max_batches"
 
         dataset = DummyDataset(
@@ -509,11 +567,7 @@ class TestGoldSelector:
             == 10
         )
 
-        pxt.drop_dir("unit_test", force=True)
-
     def test_select_in_table_with_restart_and_reducer(self):
-        pxt.drop_dir("unit_test", force=True)
-
         table_path = "unit_test.test_select_max_batches"
 
         dataset = DummyDataset(
@@ -543,11 +597,7 @@ class TestGoldSelector:
             == 20
         )
 
-        pxt.drop_dir("unit_test", force=True)
-
     def test_select_in_table_with_restart(self):
-        pxt.drop_dir("unit_test", force=True)
-
         table_path = "unit_test.test_select_max_batches"
 
         dataset = DummyDataset(
@@ -573,11 +623,7 @@ class TestGoldSelector:
             == 20
         )
 
-        pxt.drop_dir("unit_test", force=True)
-
     def test_select_in_table_with_restart_disallowed(self):
-        pxt.drop_dir("unit_test", force=True)
-
         table_path = "unit_test.test_select_max_batches"
 
         dataset = DummyDataset(
@@ -594,15 +640,11 @@ class TestGoldSelector:
 
         # calling select_in_table when a table exists and allow_existing is False should raise
         with pytest.raises(
-            ValueError, match="already exists and allow_existing is set to"
+            ValueError, match="already exists while allow_existing is False"
         ):
             selector.select_in_table(dataset, select_size=20, value="train")
 
-        pxt.drop_dir("unit_test", force=True)
-
     def test_select_in_table_with_not_enough_sample(self):
-        pxt.drop_dir("unit_test", force=True)
-
         table_path = "unit_test.test_select_not_enough"
         dataset = DummyDataset(
             [{"vectorized": torch.rand(5), "idx": idx} for idx in range(100)]
@@ -618,14 +660,9 @@ class TestGoldSelector:
         ):
             selector.select_in_table(dataset, select_size=21, value="train")
 
-        pxt.drop_dir("unit_test", force=True)
-
     def test_select_in_table_from_table(self):
-        pxt.drop_dir("unit_test", force=True)
-
         src_path = "unit_test.test_select_in_table"
 
-        pxt.create_dir("unit_test", if_exists="ignore")
         src_table = pxt.create_table(
             src_path,
             source=[
@@ -664,14 +701,9 @@ class TestGoldSelector:
             == 6
         )
 
-        pxt.drop_dir("unit_test", force=True)
-
     def test_select_in_table_from_table_with_vectorized_included(self):
-        pxt.drop_dir("unit_test", force=True)
-
         src_path = "unit_test.test_select_in_table"
 
-        pxt.create_dir("unit_test", if_exists="ignore")
         src_table = pxt.create_table(
             src_path,
             source=[
@@ -708,11 +740,122 @@ class TestGoldSelector:
             == 6
         )
 
-        pxt.drop_dir("unit_test", force=True)
+    def test_select_in_table_fills_vectors_of_existing_rows(self):
+        src_path = "unit_test.test_select_fill_vectors_src"
+
+        src_table = pxt.create_table(
+            src_path,
+            source=[
+                {
+                    "vectorized": torch.rand(5).numpy().astype(np.float32),
+                    "idx": idx % 10,
+                    "idx_vector": idx,
+                    "meta": f"row-{idx}",
+                }
+                for idx in range(100)
+            ],
+            if_exists="replace_force",
+            primary_key="idx_vector",
+        )
+
+        # a first run that leaves a selection table without the vectorized column
+        selector = GoldSelector(
+            table_path="unit_test.test_select_fill_vectors",
+            allow_existing=True,
+            batch_size=10,
+            to_keep_schema={"meta": pxt.String},
+        )
+        partial_table = selector.select_in_table(
+            src_table, select_size=3, value="train"
+        )
+        selected_before = selector.get_selection_indices(
+            partial_table, "train", selector.selection_key
+        )
+        meta_before = {
+            row["idx_vector"]: row["meta"] for row in partial_table.collect()
+        }
+
+        # resuming with the vectors in the table fills the rows that were already there
+        selector.include_vectorized_in_table = True
+        selection_table = selector.select_in_table(
+            src_table, select_size=6, value="train"
+        )
+
+        assert selection_table.count() == 100
+        assert selector.vectorized_key in selection_table.columns()
+
+        source_vectors = {
+            row["idx_vector"]: row["vectorized"]
+            for row in src_table.select(
+                src_table.idx_vector, src_table.vectorized
+            ).collect()
+        }
+        table_rows = selection_table.select(
+            selection_table.idx_vector, selection_table.vectorized, selection_table.meta
+        ).collect()
+        assert len(table_rows) == 100
+        for row in table_rows:
+            assert row["vectorized"] is not None
+            np.testing.assert_allclose(
+                np.asarray(row["vectorized"]),
+                np.asarray(source_vectors[row["idx_vector"]]),
+            )
+            assert row["meta"] == meta_before[row["idx_vector"]]
+
+        # a second call changes nothing and duplicates nothing
+        again = selector.select_in_table(src_table, select_size=6, value="train")
+        assert again.count() == 100
+        for row in again.select(again.idx_vector, again.vectorized).collect():
+            np.testing.assert_allclose(
+                np.asarray(row["vectorized"]),
+                np.asarray(source_vectors[row["idx_vector"]]),
+            )
+
+        # the rows selected before the resume are still selected, and the new ones are added
+        selected_after = selector.get_selection_indices(
+            selection_table, "train", selector.selection_key
+        )
+        assert selected_before <= selected_after
+        assert len(selected_after) == 6
+
+    def test_select_in_table_rejects_rows_missing_from_source(self):
+        src_path = "unit_test.test_select_fill_vectors_missing_src"
+
+        src_table = pxt.create_table(
+            src_path,
+            source=[
+                {
+                    "vectorized": torch.rand(5).numpy().astype(np.float32),
+                    "idx": idx % 10,
+                    "idx_vector": idx,
+                }
+                for idx in range(30)
+            ],
+            if_exists="replace_force",
+            primary_key="idx_vector",
+        )
+
+        selector = GoldSelector(
+            table_path="unit_test.test_select_fill_vectors_missing",
+            allow_existing=True,
+            batch_size=10,
+            max_batches=1,
+        )
+        selector.select_in_table(src_table, select_size=2, value="train")
+
+        # one sample of the selection table is removed from the source before the vectors are added
+        src_table.delete(where=src_table.idx_vector == 3)
+
+        selector = GoldSelector(
+            table_path="unit_test.test_select_fill_vectors_missing",
+            allow_existing=True,
+            batch_size=10,
+            include_vectorized_in_table=True,
+        )
+        with pytest.raises(ValueError, match=r"cannot be filled: \[3\]"):
+            selector.select_in_table(src_table, select_size=4, value="train")
 
     def test_select_in_dataset_from_dataset(self):
-        pxt.drop_dir("unit_test", force=True)
-
         table_path = "unit_test.test_select_from_dataset"
 
         dataset = DummyDataset(
@@ -741,11 +884,120 @@ class TestGoldSelector:
 
         dataset.keep_cache = False
 
-        pxt.drop_dir("unit_test", force=True)
+    def test_select_from_dataset_with_restrict_to(self):
+        table_path = "unit_test.test_restrict_to"
+
+        dataset = DummyDataset(
+            [
+                {"vectorized": torch.rand(5), "idx": idx, "idx_vector": idx}
+                for idx in range(20)
+            ]
+        )
+
+        selector = GoldSelector(
+            table_path=table_path, allow_existing=False, batch_size=10, max_batches=None
+        )
+
+        dataset = selector.select_in_dataset(
+            dataset, select_size=3, value="train", restrict_to={0, 1, 2, 3, 4}
+        )
+
+        selected_indices = set()
+        for item in dataset:
+            if item["selected"] == "train":
+                selected_indices.add(item["idx_vector"])
+
+        assert len(selected_indices) == 3
+        assert selected_indices.issubset({0, 1, 2, 3, 4})
+
+        dataset.keep_cache = False
+
+    def test_select_from_table_with_restrict_to(self):
+        src_path = "unit_test.src_table_restrict"
+        src_table = pxt.create_table(
+            src_path,
+            source=[
+                {
+                    "vectorized": torch.rand(5).numpy().astype(np.float32),
+                    "idx": idx,
+                    "idx_vector": idx,
+                }
+                for idx in range(10)
+            ],
+            if_exists="replace_force",
+            primary_key="idx_vector",
+        )
+
+        selector = GoldSelector(
+            table_path="unit_test.test_select_from_table_restrict", allow_existing=True
+        )
+
+        result_table = selector.select_in_table(
+            src_table, select_size=2, value="train", restrict_to={2, 5, 7}
+        )
+
+        assert result_table.count() == 10  # full table preserved
+
+        selected_indices = selector.get_selection_indices(
+            result_table, "train", selector.selection_key
+        )
+        assert len(selected_indices) == 2
+        assert selected_indices.issubset({2, 5, 7})
+
+    def test_select_in_dataset_with_restriction_idx_key(self):
+        table_path = "unit_test.test_restriction_idx_key"
+
+        dataset = DummyDataset(
+            [
+                {"vectorized": torch.rand(5), "idx": idx, "idx_vector": idx + 100}
+                for idx in range(20)
+            ]
+        )
+        selector = GoldSelector(
+            table_path=table_path, allow_existing=False, batch_size=10, max_batches=None
+        )
+        dataset = selector.select_in_dataset(
+            dataset,
+            select_size=3,
+            value="train",
+            restrict_to={0, 1, 4},
+            restriction_idx_key="idx",
+        )
+        selected_indices = set()
+        selected_idx_vector = set()
+        for item in dataset:
+            if item["selected"] == "train":
+                assert item["idx_vector"] == item["idx"] + 100
+                selected_indices.add(item["idx"])
+                selected_idx_vector.add(item["idx_vector"])
+
+        assert len(selected_indices) == 3
+        assert selected_indices.issubset({0, 1, 4})
+        assert selected_idx_vector.issubset({100, 101, 104})
+
+        dataset.keep_cache = False
+
+    def test_select_in_dataset_with_restrict_to_exceeding_size(self):
+        table_path = "unit_test.test_restrict_to"
+
+        dataset = DummyDataset(
+            [
+                {"vectorized": torch.rand(5), "idx": idx, "idx_vector": idx}
+                for idx in range(20)
+            ]
+        )
+        selector = GoldSelector(
+            table_path=table_path, allow_existing=False, batch_size=10, max_batches=None
+        )
+
+        with pytest.raises(
+            ValueError, match="cannot be greater than the total number of samples"
+        ):
+            selector.select_in_dataset(
+                dataset, select_size=5, value="train", restrict_to={0, 1, 2}
+            )
 
     def test_select_in_table_from_dataset_with_already_selected(self):
-        pxt.drop_dir("unit_test", force=True)
-
         table_path = "unit_test.test_select_from_dataset"
 
         dataset = DummyDataset(
@@ -769,11 +1021,7 @@ class TestGoldSelector:
         ):
             selector.select_in_table(dataset, select_size=15, value="train")
 
-        pxt.drop_dir("unit_test", force=True)
-
     def test_select_in_dataset_with_drop_table(self):
-        pxt.drop_dir("unit_test", force=True)
-
         table_path = "unit_test.test_select_from_dataset"
 
         dataset = DummyDataset(
@@ -798,14 +1046,19 @@ class TestGoldSelector:
 
         dataset.keep_cache = False
 
-        pxt.drop_dir("unit_test", force=True)
+    def test_select_in_table_rejects_none_value(self):
+        selector = GoldSelector(table_path="unit_test.test_reject_none")
+
+        with pytest.raises(TypeError, match="value must be a non-null string"):
+            selector.select_in_table(
+                DummyDataset([{"vectorized": torch.rand(5), "idx": 0}]),
+                select_size=1,
+                value=None,
+            )
 
     def test_get_selected_indices(self):
-        pxt.drop_dir("unit_test", force=True)
-
         src_path = "unit_test.test_select"
 
-        pxt.create_dir("unit_test", if_exists="ignore")
         src_table = pxt.create_table(
             src_path,
             source=[
@@ -878,8 +1131,6 @@ class TestGoldSelector:
                 label_value="other",
             )
 
-        pxt.drop_dir("unit_test", force=True)
-
 
 class TestGoldGreedyClosestPointSelectionTool:
     def test_simple_selection(self) -> None:
@@ -929,14 +1180,16 @@ class TestGoldGreedyClosestPointSelectionTool:
     def test_rejects_1d_tensor(self) -> None:
         tool = GoldGreedyClosestPointSelectionTool(device="cpu")
         with pytest.raises(
-            ValueError, match="GoldSelectionTool only accepts 2D tensors"
+            ValueError,
+            match="GoldGreedyClosestPointSelectionTool must be a 2D floating tensor",
         ):
             tool.select(torch.randn(10), k=2)
 
     def test_rejects_3d_tensor(self) -> None:
         tool = GoldGreedyClosestPointSelectionTool(device="cpu")
         with pytest.raises(
-            ValueError, match="GoldSelectionTool only accepts 2D tensors"
+            ValueError,
+            match="GoldGreedyClosestPointSelectionTool must be a 2D floating tensor",
         ):
             tool.select(torch.randn(10, 5, 3), k=2)
 
@@ -989,14 +1242,16 @@ class TestGoldGreedyFarthestPointSelectionTool:
     def test_rejects_1d_tensor(self) -> None:
         tool = GoldGreedyFarthestPointSelectionTool(device="cpu")
         with pytest.raises(
-            ValueError, match="GoldSelectionTool only accepts 2D tensors"
+            ValueError,
+            match="GoldGreedyFarthestPointSelectionTool must be a 2D floating tensor",
         ):
             tool.select(torch.randn(10), k=2)
 
     def test_rejects_3d_tensor(self) -> None:
         tool = GoldGreedyFarthestPointSelectionTool(device="cpu")
         with pytest.raises(
-            ValueError, match="GoldSelectionTool only accepts 2D tensors"
+            ValueError,
+            match="GoldGreedyFarthestPointSelectionTool must be a 2D floating tensor",
         ):
             tool.select(torch.randn(10, 5, 3), k=2)
 
@@ -1049,14 +1304,16 @@ class TestGoldGreedyKCenterSelectionTool:
     def test_rejects_1d_tensor(self) -> None:
         tool = GoldGreedyKCenterSelectionTool(device="cpu")
         with pytest.raises(
-            ValueError, match="GoldSelectionTool only accepts 2D tensors"
+            ValueError,
+            match="GoldGreedyKCenterSelectionTool must be a 2D floating tensor",
         ):
             tool.select(torch.randn(10), k=2)
 
     def test_rejects_3d_tensor(self) -> None:
         tool = GoldGreedyKCenterSelectionTool(device="cpu")
         with pytest.raises(
-            ValueError, match="GoldSelectionTool only accepts 2D tensors"
+            ValueError,
+            match="GoldGreedyKCenterSelectionTool must be a 2D floating tensor",
         ):
             tool.select(torch.randn(10, 5, 3), k=2)
 
@@ -1097,6 +1354,7 @@ class TestGoldGreedyKCenterSelectionTool:
 
 
 class TestGoldGreedyKernelPointsSelectionTool:
+    @requires_coreax
     def test_simple_usage(self) -> None:
         tool = GoldGreedyKernelPointsSelectionTool(
             feature_kernel=LinearKernel(output_scale=1, constant=0)
@@ -1110,6 +1368,7 @@ class TestGoldGreedyKernelPointsSelectionTool:
         assert len(indices) == k
         assert len(set(indices)) == k
 
+    @requires_coreax
     def test_select_all_points_with_linear_kernel(self) -> None:
         tool = GoldGreedyKernelPointsSelectionTool(
             feature_kernel=LinearKernel(output_scale=1, constant=0)
@@ -1123,6 +1382,7 @@ class TestGoldGreedyKernelPointsSelectionTool:
         assert len(indices) == k
         assert len(set(indices)) == k
 
+    @requires_coreax
     def test_with_k_greater_than_size(self) -> None:
         x = torch.tensor([[0.0], [1.0]], dtype=torch.float32)
 
@@ -1132,23 +1392,47 @@ class TestGoldGreedyKernelPointsSelectionTool:
         with pytest.raises(ValueError, match="k cannot be greater"):
             tool.select(x, k=5)
 
+    @requires_coreax
     def test_rejects_1d_tensor(self) -> None:
         tool = GoldGreedyKernelPointsSelectionTool(
             feature_kernel=LinearKernel(output_scale=1, constant=0)
         )
         with pytest.raises(
-            ValueError, match="GoldSelectionTool only accepts 2D tensors"
+            ValueError,
+            match="GoldGreedyKernelPointsSelectionTool must be a 2D floating tensor",
         ):
             tool.select(torch.randn(10), k=2)
 
+    @requires_coreax
     def test_rejects_3d_tensor(self) -> None:
         tool = GoldGreedyKernelPointsSelectionTool(
             feature_kernel=LinearKernel(output_scale=1, constant=0)
         )
         with pytest.raises(
-            ValueError, match="GoldSelectionTool only accepts 2D tensors"
+            ValueError,
+            match="GoldGreedyKernelPointsSelectionTool must be a 2D floating tensor",
         ):
             tool.select(torch.randn(10, 5, 3), k=2)
+
+    @pytest.mark.parametrize(
+        ("build", "match"),
+        [
+            (
+                lambda: GoldGreedyKernelPointsSelectionTool(feature_kernel=Mock()),
+                "GoldGreedyKernelPointsSelectionTool is not available on Windows",
+            ),
+            (
+                lambda: GoldSelector(table_path="unit_test.select_windows_default"),
+                "GoldSelector needs an explicit selection_tool on Windows",
+            ),
+        ],
+        ids=["tool", "selector_default_tool"],
+    )
+    def test_rejects_windows(self, monkeypatch, build, match) -> None:
+        monkeypatch.setattr(sys, "platform", "win32")
+
+        with pytest.raises(RuntimeError, match=match):
+            build()
 
 
 class TestGoldZCoreSelectionTool:
@@ -1223,6 +1507,28 @@ class TestGoldZCoreSelectionTool:
         indices2 = tool2.select(x, k=k)
 
         assert indices1 == indices2
+
+    def test_select_random_state_replays_selection(self):
+        device = torch.device("cpu")
+        x = torch.randn(20, 4)
+
+        tool = GoldZCoreSelectionTool(
+            device=device,
+            n_dim_for_score=2,
+            n_random_anchors=15,
+            n_redundancy=5,
+            random_state=123,
+        )
+
+        initial = tool.random_state
+        first = tool.select(x, k=5)
+        assert tool.random_state != initial
+
+        tool.update_random_state(initial)
+        assert tool.random_state == initial
+        assert tool.select(x, k=5) == first
+        held = tool.random_state
+        assert tool.random_state == held
 
     def test_select_n_dim_for_score_exceeds_feature_dim(self):
         device = torch.device("cpu")

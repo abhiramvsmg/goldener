@@ -1,6 +1,14 @@
+"""Transforms for vision data.
+
+`PatchifyImageMask` patchifies a binary mask to align it with the tokens of a ViT model, so that the mask can be
+used to filter the token vectors during the vectorization (see `goldener.vectorize`).
+"""
+
 from typing import Any
 
 import torch
+
+from goldener.utils import validate_scalar
 from torchvision.transforms.v2 import Transform
 
 
@@ -8,14 +16,33 @@ class PatchifyImageMask(Transform):
     """Patchify a binary mask in order to align it with the tokens of a ViT model.
 
     Attributes:
-        patch_size: The size of the patches to create.
-        match_ratio: The ratio of non zero pixels in a patch to consider it as a valid token for the class.
+        patch_size: Positive integer side length of each square patch. Defaults to 16.
+        match_ratio: Threshold in `[0, 1]` for the fraction of nonzero pixels in a
+            patch. A patch is selected only when its fraction exceeds this value.
+            Defaults to 0.5.
     """
 
     def __init__(self, patch_size: int = 16, match_ratio: float = 0.5) -> None:
+        """Configure the mask patch size and selection threshold.
+
+        Args:
+            patch_size: Positive integer side length of each square patch. Defaults
+                to 16. Input height and width must be divisible by this value.
+            match_ratio: Threshold in `[0, 1]` for the fraction of nonzero pixels
+                required to select a patch. The comparison is strict. Defaults to 0.5.
+
+        Raises:
+            ValueError: If `patch_size` is not a positive integer or `match_ratio`
+                is outside `[0, 1]`. Boolean patch sizes are not accepted.
+        """
         super().__init__()
-        if patch_size <= 0:
-            raise ValueError("patch_size must be a positive integer")
+        validate_scalar(
+            patch_size,
+            "patch_size",
+            kind="integer",
+            require_nonnegative=True,
+            allow_zero=False,
+        )
         self.patch_size = patch_size
 
         if not 0.0 <= match_ratio <= 1.0:
@@ -31,8 +58,12 @@ class PatchifyImageMask(Transform):
             params: A dictionary of parameters (not used in this transform).
 
         Returns:
-            A tensor of shape (B, N) where N is the number of patches (H // patch_size) * (W // patch_size)
+            A float32 tensor of shape (B, 1, N) where N is the number of patches (H // patch_size) * (W // patch_size)
             and each value is 1 if the ratio of non zero pixels in the patch is greater than match_ratio, otherwise 0.
+
+        Raises:
+            ValueError: If the input is not a binary, single-channel 4D mask or
+                its spatial dimensions are not divisible by patch_size.
         """
         if inpt.ndim != 4:
             raise ValueError("Input tensor must have shape (B, C, H, W)")

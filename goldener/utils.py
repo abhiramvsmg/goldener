@@ -1,10 +1,179 @@
+"""Generic utilities shared by the Goldener features.
+
+This module gathers helpers to validate inputs (shapes, sampling sizes, types), to compute sampling counts from
+ratios and to distribute them among chunks, and to filter or transform batches (e.g. binarizing multiple targets,
+or splitting multilabel samples into independent labels).
+"""
+
 import math
 from collections import defaultdict
-from typing import Iterable, Any, TypeVar
+from numbers import Real
+from typing import Any, Iterable, Literal, TypeVar
 
 import torch
 
 from goldener.torch_utils import get_unique_values_in_tensor
+
+
+def validate_scalar(
+    value: object,
+    name: str,
+    *,
+    kind: Literal["integer", "real"],
+    allow_none: bool = False,
+    require_nonnegative: bool = False,
+    allow_zero: bool = True,
+) -> None:
+    """Validate a numeric scalar with optional constraints on its value.
+
+    Args:
+        value: Scalar to validate. Booleans are not accepted.
+        name: Parameter name included in the error message.
+        kind: Whether to require a Python integer or a finite real number.
+            Integer-valued floats are only accepted with `kind="real"`.
+        allow_none: Whether `None` is also valid. Defaults to `False`.
+        require_nonnegative: Whether negative values are invalid. Defaults to
+            `False`.
+        allow_zero: Whether zero is valid. Defaults to `True`. Set to `False`
+            with `require_nonnegative=True` to require a positive value.
+
+    Raises:
+        ValueError: If the kind is unsupported or the value fails the type,
+            finiteness, or range checks.
+    """
+    if kind not in ("integer", "real"):
+        raise ValueError(f"Unsupported scalar kind: {kind!r}.")
+
+    if value is None and allow_none:
+        return
+
+    if require_nonnegative:
+        requirement = " nonnegative" if allow_zero else " positive"
+    elif not allow_zero:
+        requirement = " nonzero"
+    else:
+        requirement = ""
+
+    suffix = " or None" if allow_none else ""
+    if kind == "integer":
+        article = "a" if requirement else "an"
+        message = f"{name} must be {article}{requirement} integer{suffix}."
+    else:
+        constraint = f" and{requirement}" if requirement else ""
+        message = f"{name} must be finite{constraint}{suffix}."
+
+    if isinstance(value, bool):
+        raise ValueError(message)
+
+    if kind == "integer":
+        if not isinstance(value, int):
+            raise ValueError(message)
+    elif not isinstance(value, Real) or not math.isfinite(value):
+        raise ValueError(message)
+
+    if (require_nonnegative and value < 0) or (not allow_zero and value == 0):
+        raise ValueError(message)
+
+
+_UNSIGNED_INTEGER_DTYPES = (
+    torch.uint8,
+    *(
+        getattr(torch, dtype)
+        for dtype in ("uint16", "uint32", "uint64")
+        if hasattr(torch, dtype)
+    ),
+)
+_INTEGER_DTYPES = (
+    torch.int8,
+    torch.int16,
+    torch.int32,
+    torch.int64,
+    *_UNSIGNED_INTEGER_DTYPES,
+)
+
+
+def validate_batched_tensor(
+    tensor: torch.Tensor | None,
+    dim: int,
+    batch_size: int | None,
+    name: str,
+    *,
+    kind: Literal["integer", "floating"],
+    allow_none: bool = False,
+    require_nonnegative: bool = False,
+    allow_zero: bool = True,
+) -> torch.Tensor | None:
+    """Validate a tensor with a fixed rank and optional leading size.
+
+    Every dimension must have positive length. Floating tensors are also
+    checked for NaN and infinity.
+
+    Args:
+        tensor: Tensor to validate. Booleans are not accepted.
+        dim: Required number of dimensions, at least one.
+        batch_size: Required size of dimension 0, or `None` to skip this check.
+        name: Argument name included in error messages.
+        kind: Whether to require an integer or floating tensor.
+        allow_none: Whether `None` is returned unchanged. Defaults to `False`.
+        require_nonnegative: Whether negative values are invalid. Defaults to
+            `False`.
+        allow_zero: Whether zero is valid. Defaults to `True`. Set to `False`
+            with `require_nonnegative=True` to require positive values.
+
+    Returns:
+        The validated tensor, or `None` if allowed and supplied.
+
+    Raises:
+        ValueError: If the kind is unsupported, the tensor is missing when
+            required, or its dtype, shape, or values violate the constraints.
+    """
+    if kind not in ("integer", "floating"):
+        raise ValueError(f"Unsupported tensor kind: {kind!r}.")
+
+    if tensor is None:
+        if allow_none:
+            return None
+        raise ValueError(f"{name} is required.")
+
+    if (
+        not isinstance(tensor, torch.Tensor)
+        or tensor.ndim == 0
+        or tensor.ndim != dim
+        or (
+            not tensor.is_floating_point()
+            if kind == "floating"
+            else tensor.dtype not in _INTEGER_DTYPES
+        )
+    ):
+        shape = getattr(tensor, "shape", None)
+        dtype = getattr(tensor, "dtype", type(tensor).__name__)
+        raise ValueError(
+            f"{name} must be a {dim}D {kind} tensor; "
+            f"got shape {shape} and dtype {dtype}."
+        )
+
+    if 0 in tensor.shape:
+        raise ValueError(f"{name} must have positive length along every dimension.")
+
+    if batch_size is not None and tensor.shape[0] != batch_size:
+        raise ValueError(
+            f"{name} must contain one entry per row; "
+            f"got {tensor.shape[0]} entries for {batch_size} rows."
+        )
+
+    if kind == "floating" and not torch.isfinite(tensor).all():
+        raise ValueError(f"{name} must contain only finite values.")
+
+    if require_nonnegative and tensor.dtype not in _UNSIGNED_INTEGER_DTYPES:
+        invalid = tensor < 0 if allow_zero else tensor <= 0
+        if invalid.any():
+            requirement = "nonnegative" if allow_zero else "positive"
+            raise ValueError(f"{name} must contain only {requirement} values.")
+    elif not allow_zero and (tensor == 0).any():
+        requirement = "positive" if require_nonnegative else "nonzero"
+        raise ValueError(f"{name} must contain only {requirement} values.")
+
+    return tensor
 
 
 def check_x_and_y_shapes(x_shape: tuple[int, ...], y_shape: tuple[int, ...]) -> None:
@@ -322,8 +491,8 @@ def get_sampling_count_from_size(
 
     Args:
         sampling_size: The sampling size (can be int or float). If int, it represents the exact number of samples
-        and it is required to be less than total_size. If float, it represents the fraction of total size and it
-        is required to be in the range (0.0, 1.0].
+        and it is required to be less than total_size. If float, it represents the fraction of total size, rounded
+        down with a minimum of one sample, and it is required to be in the range (0.0, 1.0].
         total_size: The total size of the data (Optional, required if sampling_size is float).
 
     Returns:
@@ -351,7 +520,7 @@ def get_sampling_count_from_size(
     if total_size is None:
         raise ValueError("Total size must be provided when sampling size is a float.")
 
-    return math.ceil(sampling_size * total_size)
+    return max(1, math.floor(sampling_size * total_size))
 
 
 def transform_batch_from_multiple_to_binarized_targets(

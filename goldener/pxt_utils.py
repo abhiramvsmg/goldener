@@ -1,8 +1,14 @@
-from collections import defaultdict
-from typing import Literal, Any, Iterator, Sequence, Callable
-import shutil
+"""Utilities to store and read the results of Goldener.
 
-import numpy as np
+All the steps of Goldener store their results locally, in tables. This module gathers the helpers to create and
+query these tables, and `GoldPxtTorchDataset`, a PyTorch dataset reading such a table while restoring the original
+shape of the array columns.
+"""
+
+from typing import Literal, Any, Iterator, Callable
+import shutil
+import uuid
+
 import pixeltable as pxt
 from pixeltable import Query
 from pixeltable.catalog import Table
@@ -33,6 +39,28 @@ def get_expr_from_column_name(table: Table, column_name: str) -> Expr:
         raise ValueError(f"Column '{column_name}' does not exist in the table schema.")
 
     return getattr(table, column_name)
+
+
+def validate_vector_column(table: Table, column_name: str) -> None:
+    """Require a one-dimensional stored vector array with positive width.
+
+    Args:
+        table: PixelTable table containing the vector column.
+        column_name: Name of the column storing one vector per row.
+
+    Raises:
+        ValueError: If the column is not an array with a one-dimensional shape,
+            or its feature width is zero. An unspecified feature width is allowed.
+        KeyError: If the column does not exist in the table schema.
+    """
+    column_type = table.select().schema[column_name]
+    if (
+        not isinstance(column_type, ArrayType)
+        or column_type.shape is None
+        or len(column_type.shape) != 1
+        or column_type.shape[0] == 0
+    ):
+        raise ValueError("The vector column has an incompatible shape.")
 
 
 def create_pxt_dirs_for_path(table_path: str) -> None:
@@ -122,40 +150,6 @@ def set_value_to_idx_rows(
     table.where(idx_expr.isin(indices)).update({col_expr.display_str(): value})
 
 
-def pxt_torch_dataset_collate_fn(batch: list[dict[str, Any]]) -> dict[str, Any]:
-    """Collate function for torch datasets obtained from a Pixeltable table.
-
-    Args:
-        batch: A list of samples, where each sample is a dictionary.
-
-    Returns:
-        A single dictionary with collated values. The numpy arrays and integers
-        are stacked into torch tensors. All other types are kept as lists.
-    """
-    value_list_dict = defaultdict(list)
-    conversion_dict: dict[str, Callable[[Sequence[Any]], torch.Tensor]] = {}
-
-    def stack_arrays_and_convert_to_torch(arrays: Sequence[np.ndarray]) -> torch.Tensor:
-        return torch.from_numpy(np.stack(arrays, axis=0))
-
-    def stack_int_as_torch(ints: Sequence[int]) -> torch.Tensor:
-        return torch.tensor(ints, dtype=torch.int64)
-
-    for idx_sample, sample in enumerate(batch):
-        for key, value in sample.items():
-            value_list_dict[key].append(value)
-            if idx_sample == 0:
-                if isinstance(value, np.ndarray):
-                    conversion_dict[key] = stack_arrays_and_convert_to_torch
-                elif isinstance(value, int):
-                    conversion_dict[key] = stack_int_as_torch
-
-    return {
-        key: conversion_dict[key](value) if key in conversion_dict else value
-        for key, value in value_list_dict.items()
-    }
-
-
 class GoldPxtTorchDataset(PixeltablePytorchDataset):
     """A Pixeltable PyTorch Dataset that reshapes array columns to their original shapes.
 
@@ -185,9 +179,28 @@ class GoldPxtTorchDataset(PixeltablePytorchDataset):
         )
         self.keep_cache = keep_cache
 
-        torch_dataset = source.to_pytorch_dataset()
+        pxt.create_dir("tmp", if_exists="ignore")
+        snapshot_path = f"tmp/snapshot_{uuid.uuid4().hex}"
+        snapshot = pxt.create_snapshot(snapshot_path, source)
+        assert snapshot is not None
+        try:
+            self._length = snapshot.count()
+            torch_dataset = snapshot.to_pytorch_dataset()
+        finally:
+            pxt.drop_table(snapshot_path, force=True)
         assert isinstance(torch_dataset, PixeltablePytorchDataset)
         super().__init__(torch_dataset.path, torch_dataset.image_format)
+
+    def __len__(self) -> int:
+        """Get the number of samples in the dataset.
+
+        The count is captured from the source at conversion time, as the dataset
+        iterates over a snapshot of the source stored as parquet files.
+
+        Returns:
+            The number of samples in the dataset.
+        """
+        return self._length
 
     def __iter__(self) -> Iterator[dict[str, Any]]:
         """Iterate over the dataset, reshaping array columns to their original shapes.
@@ -337,6 +350,58 @@ def get_sample_row_from_idx(
     return sample
 
 
+def sample_indices_for_vectors(table: Table, idx_vectors: list[int]) -> torch.Tensor:
+    """Return sample ids in the same order as `idx_vectors`.
+
+    Args:
+        table: Table whose `idx` and `idx_vector` columns associate each vector
+            with its source sample.
+        idx_vectors: Vector ids in the row order of the vectors about to be scored.
+
+    Returns:
+        An int64 tensor shaped `(len(idx_vectors),)`.
+
+    Raises:
+        ValueError: If the table has no sample idx for a vector id.
+    """
+    rows = (
+        table.where(table.idx_vector.isin(idx_vectors))
+        .select(table.idx_vector, table.idx)
+        .collect()
+    )
+    idx_by_vector = {int(row["idx_vector"]): int(row["idx"]) for row in rows}
+    missing = [idx for idx in idx_vectors if idx not in idx_by_vector]
+    if missing:
+        raise ValueError(
+            f"Weighing table is missing sample idx for vector indices {missing}."
+        )
+    return torch.tensor([idx_by_vector[idx] for idx in idx_vectors], dtype=torch.long)
+
+
+def count_computed_elements(table: Table, col_expr: Expr, idx_col: Expr) -> int:
+    """Count the distinct samples that already have a computed element in a table.
+
+    A sample counts as computed when its `col_expr` value is set, the same rule the
+    sequential describe and vectorize steps use to skip samples when resuming. Distinct
+    `idx_col` values are counted, so a sample stored as several rows (e.g. one per vector)
+    is counted once.
+
+    Args:
+        table: The PixelTable table holding the results.
+        col_expr: Expression of the column holding the computed element.
+        idx_col: Expression of the column holding the sample index.
+
+    Returns:
+        The number of distinct samples with a computed element.
+    """
+    return (
+        table.where(col_expr != None)  # noqa: E711
+        .select(idx_col)
+        .distinct()
+        .count()
+    )
+
+
 def get_valid_table(
     table: Table | str,
     minimal_schema: dict[str, type],
@@ -482,3 +547,40 @@ def get_max_value_in_column(
         raise TypeError("The maximum value is not an integer.")
 
     return max_value
+
+
+def get_chunk_view(
+    table: Table,
+) -> Table:
+    """Get a view of the PixelTable table with only the chunk column added.
+
+    Args:
+        table: The PixelTable table to add a view from
+
+    Returns:
+        A PixelTable view containing an additional chunk column.
+    """
+
+    chunks_view = pxt.create_view(
+        f"{table.get_metadata()['path']}_chunks",
+        table,
+        additional_columns={"chunk": pxt.Int},
+        if_exists="ignore",
+    )
+    assert chunks_view is not None
+    # the view can only have the "chunk" column as an additional column
+    if set(chunks_view.columns()).difference(set(table.columns())) != {"chunk"}:
+        raise ValueError(
+            f"Chunk view {chunks_view.get_metadata()['path']} has unexpected columns: {chunks_view.columns()}"
+        )
+
+    assert chunks_view is not None
+    return chunks_view
+
+
+@pxt.udf
+def assign_chunk(
+    idx_vector: int, chunk: int | None, assignments: dict[str, int]
+) -> int | None:
+    """Replace assigned vectors' chunk values while retaining other populations."""
+    return assignments.get(str(idx_vector), chunk)

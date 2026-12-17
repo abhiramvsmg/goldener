@@ -1,34 +1,57 @@
+"""Vectorization of the embeddings into 2D tensors of vectors.
+
+An embedding is a tensor of at least 3 dimensions (batch, channels and e.g. tokens or pixels). The algorithms of Goldener work on
+2D tensors of vectors, so the embeddings are flattened into vectors and, optionally, some of these vectors are
+filtered out (e.g. keeping only the vectors of a region of interest given by a target).
+
+- `GoldTensorVectorizationTool` transforms a tensor into vectors, using `Filter2DWithCount` and `FilterLocation`
+  to filter them, and returns a `Vectorized` object keeping track of the sample of each vector.
+- `GoldVectorizer` applies the vectorization on a whole dataset in batches and stores the vectors locally,
+  without recomputing already vectorized samples.
+
+The vectors are the input of the clustering (`goldener.clusterize`) and selection (`goldener.select`) steps.
+"""
+
+import math
+import time
+from itertools import islice
 from dataclasses import dataclass
 from functools import partial
 from logging import getLogger
 
-from pixeltable import Error
+from pixeltable import Error, Query
 from torch.utils.data import RandomSampler, Dataset, DataLoader
 from tqdm import tqdm
 from typing_extensions import assert_never
 from typing import Callable, Any
 
 from enum import Enum
-
 import torch
 from torch import Generator
 
 import pixeltable as pxt
 from pixeltable.catalog import Table
 
+from goldener.do import GoldDoerWithTable
 from goldener.embed import EmbeddingFusionStrategy, GoldEmbeddingFusionTool
+from goldener.select import GoldSelectionTool
 from goldener.pxt_utils import (
     GoldPxtTorchDataset,
+    count_computed_elements,
     get_valid_table,
     get_sample_row_from_idx,
-    pxt_torch_dataset_collate_fn,
     get_expr_from_column_name,
     make_batch_ready_for_table,
     check_pxt_table_has_primary_key,
     get_max_value_in_column,
 )
-from goldener.torch_utils import make_2d_tensor, get_dataset_sample_dict
+from goldener.torch_utils import (
+    collate_keeping_sequences_as_sequences,
+    get_dataset_sample_dict,
+    make_2d_tensor,
+)
 from goldener.utils import (
+    validate_scalar,
     check_x_and_y_shapes,
     filter_batch_from_indices,
     transform_batch_from_multiple_to_binarized_targets,
@@ -58,6 +81,7 @@ class Filter2DWithCount:
         _filter_location: Location to filter from (start, end, random).
         _filter_count: Number of rows to filter.
         _keep: Whether to keep or remove the filtered rows.
+        _generator: Random number generator used for random filtering, if provided.
         _random_sampler: Sampler for random filtering.
     """
 
@@ -85,14 +109,10 @@ class Filter2DWithCount:
         self._filter_location = filter_location
         self._filter_count = filter_count
         self._keep = keep
+        self._generator = generator
 
         if self._filter_location == FilterLocation.RANDOM:
-            self._random_sampler = partial(
-                RandomSampler,
-                replacement=False,
-                num_samples=self._filter_count,
-                generator=generator,
-            )
+            self._reset_random_sampler()
 
     @property
     def is_random(self) -> bool:
@@ -120,6 +140,34 @@ class Filter2DWithCount:
             The number of rows that the filter is set to filter.
         """
         return self._filter_count
+
+    @property
+    def generator_state(self) -> torch.Tensor | None:
+        """Return the state of the random generator.
+
+        Returns:
+            The generator state when this is a random filter with a generator,
+            otherwise None.
+        """
+        if not self.is_random or self._generator is None:
+            return None
+        return self._generator.get_state().clone()
+
+    def update_generator_state(self, state: torch.Tensor) -> None:
+        """Set the random generator state and recreate the sampler.
+
+        Does nothing when the filter is not random.
+
+        Args:
+            state: Generator state, as returned by `generator_state`.
+        """
+        if not self.is_random:
+            return
+
+        if self._generator is None:
+            self._generator = Generator()
+        self._generator.set_state(state)
+        self._reset_random_sampler()
 
     def filter(
         self,
@@ -196,6 +244,15 @@ class Filter2DWithCount:
             else {k: v[: -self._filter_count] for k, v in x.items()}
         )
 
+    def _reset_random_sampler(self) -> None:
+        """Recreate the random sampler bound to the current generator."""
+        self._random_sampler = partial(
+            RandomSampler,
+            replacement=False,
+            num_samples=self._filter_count,
+            generator=self._generator,
+        )
+
     def _random_filter(self, x: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         """Filter rows randomly from tensors."""
         first_value = next(iter(x.values()))
@@ -221,7 +278,7 @@ class Vectorized:
     batch_indices: torch.Tensor
 
 
-class TensorVectorizer:
+class GoldTensorVectorizationTool:
     """Transform input as 2D tensor and filter based on target tensor.
 
     Attributes:
@@ -233,6 +290,8 @@ class TensorVectorizer:
             for a sample after all filtering steps.
         transform_y: Optional callable to transform the target tensor before transforming it to 2D.
         channel_pos: position of the channel dimension in the input tensor to vectorize.
+        in_selection_tool: Optional smart selection tool applied after all other input filters.
+        in_selection_size: Number or fraction of vectors to keep with `in_selection_tool`.
     """
 
     def __init__(
@@ -243,8 +302,10 @@ class TensorVectorizer:
         fusion_strategy: EmbeddingFusionStrategy | None = None,
         transform_y: Callable[[torch.Tensor], torch.Tensor] | None = None,
         channel_pos: int = 1,
+        in_selection_tool: GoldSelectionTool | None = None,
+        in_selection_size: int | float = 1.0,
     ) -> None:
-        """Initialize the TensorVectorizer.
+        """Initialize the GoldTensorVectorizationTool.
 
         Args:
             keep: Optional filter to keep specific rows in the input.
@@ -254,10 +315,13 @@ class TensorVectorizer:
                 for a sample after all filtering steps.
             transform_y: Optional transformation to apply to the target tensor.
             channel_pos: Position of the channel dimension in the input tensor. Defaults to 1.
+            in_selection_tool: Optional selection tool to choose the most useful remaining vectors.
+            in_selection_size: Number or fraction of vectors for `in_selection_tool` to keep.
 
         Raises:
-            ValueError: If keep, remove and random filters are not having the expected properties.
-            See the checks in the code for details.
+            ValueError: If keep/remove filters are random or have the wrong keep
+                setting, the random filter is not random and keeping, the selection
+                size is not positive (or exceeds 1 for a float), or fusion uses CONCAT.
         """
         self.transform_y = transform_y
         self.channel_pos = channel_pos
@@ -293,12 +357,22 @@ class TensorVectorizer:
 
         self.random = random
 
+        if isinstance(in_selection_size, float):
+            if not 0 < in_selection_size <= 1:
+                raise ValueError(
+                    "'in_selection_size' must be between 0 and 1 included when provided as a float."
+                )
+        elif in_selection_size <= 0:
+            raise ValueError("'in_selection_size' must be greater than 0.")
+        self.in_selection_tool = in_selection_tool
+        self.in_selection_size = in_selection_size
+
         if (
             fusion_strategy is not None
             and fusion_strategy is EmbeddingFusionStrategy.CONCAT
         ):
             raise ValueError(
-                "The CONCAT fusion strategy is not supported in TensorVectorizer because "
+                "The CONCAT fusion strategy is not supported in GoldTensorVectorizationTool because "
                 "it does not preserve the original vector size"
             )
         self.fusion_strategy = fusion_strategy
@@ -315,7 +389,8 @@ class TensorVectorizer:
         1 vector location is non zero in the target.
 
         Args:
-            x: Input tensor to vectorize.
+            x: Input tensor with at least three dimensions, including batch and
+                feature dimensions. The feature axis is specified by channel_pos.
             y: Optional target tensor to filter the input tensor.
 
         Returns:
@@ -323,7 +398,9 @@ class TensorVectorizer:
             about which element of the batch it corresponds to.
 
         Raises:
-            ValueError: If x and y shapes are incompatible. See check_x_and_y_shapes for details.
+            ValueError: If x has fewer than three dimensions, or if x and y shapes
+                are incompatible when target filtering is applied. See
+                check_x_and_y_shapes for target-filtering shape constraints.
         """
         if x.ndim < 3:
             raise ValueError("Input tensor x to vectorize must be at least 3D.")
@@ -355,6 +432,15 @@ class TensorVectorizer:
 
             if self.random is not None and len(x_sample) > self.random.filter_count:
                 x_sample = self._apply_filter(self.random.filter, x_sample)
+
+            if self.in_selection_tool is not None:
+                selection_size = self.in_selection_size
+                if isinstance(selection_size, float):
+                    selection_size = max(1, int(len(x_sample) * selection_size))
+                selected_indices = self.in_selection_tool.select(
+                    x_sample, selection_size
+                )
+                x_sample = x_sample[selected_indices]
 
             if len(x_sample) > 1 and self.fusion_strategy is not None:
                 x_sample = GoldEmbeddingFusionTool.fuse_tensors(
@@ -426,11 +512,11 @@ class TensorVectorizer:
         return x[y.bool().squeeze(-1)]
 
 
-class GoldVectorizer:
+class GoldVectorizer(GoldDoerWithTable):
     """Extract and flatten vectors from dataset samples and store results in a PixelTable table.
 
     The GoldVectorizer processes a dataset or PixelTable table to extract and flatten vectors using a
-    `TensorVectorizer`. The computed vectors are stored in a local PixelTable table
+    `GoldTensorVectorizationTool`. The computed vectors are stored in a local PixelTable table
     (specified by `table_path`) so that the vectorization process is idempotent: calling the
     same operation multiple times will not duplicate or recompute vectors that are already
     present in the table.
@@ -445,10 +531,11 @@ class GoldVectorizer:
 
     Attributes:
         table_path: Path to the PixelTable table where vectorized outputs will be stored locally.
-        vectorizer: TensorVectorizer instance for transforming batched inputs into vectors.
+        vectorizer: GoldTensorVectorizationTool instance for transforming batched inputs into vectors.
         collate_fn: Optional function to collate dataset samples into batches composed of
             dictionaries with at least the key specified by `data_key` returning a PyTorch Tensor.
-            If None, the dataset is expected to directly provide such batches.
+            If None, `collate_keeping_sequences_as_sequences` is used, which preserves sequence-valued
+            fields as one sequence per sample.
         data_key: Key in the batch dictionary that contains the data to vectorize. Default is "embeddings".
         target_key: Optional key in the batch dictionary containing the target used to filter vectors. Default is "target".
         vectorized_key: Column name to store the resulting vectors in the PixelTable table. Default is "vectorized".
@@ -478,7 +565,7 @@ class GoldVectorizer:
     def __init__(
         self,
         table_path: str,
-        vectorizer: TensorVectorizer,
+        vectorizer: GoldTensorVectorizationTool,
         collate_fn: Callable | None = None,
         data_key: str = "embeddings",
         target_key: str = "target",
@@ -496,13 +583,15 @@ class GoldVectorizer:
         distribute: bool = False,
         drop_table: bool = False,
         max_batches: int | None = None,
+        estimation_time_batch_count: int = 2,
     ) -> None:
         """Initialize the GoldVectorizer.
 
         Args:
             table_path: Path to the PixelTable table for storing vectors.
-            vectorizer: TensorVectorizer instance for transforming tensors.
+            vectorizer: GoldTensorVectorizationTool instance for transforming tensors.
             collate_fn: Optional collate function for preparing batches.
+                If None, `collate_keeping_sequences_as_sequences` is used.
             data_key: Key for data in the batch dictionary. Defaults to "embeddings".
             target_key: Key for target in the batch dictionary. Defaults to "target".
             vectorized_key: Column name for storing vectors. Defaults to "vectorized".
@@ -520,35 +609,78 @@ class GoldVectorizer:
             distribute: Whether to use distributed processing. Defaults to False.
             drop_table: Whether to drop the table after dataset creation. Defaults to False.
             max_batches: Optional maximum number of batches to process.
+            estimation_time_batch_count: Number of initial batches used to estimate the total
+                computation time. Defaults to 2.
+
+        Raises:
+            NotImplementedError: If `distribute` is True.
+            ValueError: If `estimation_time_batch_count` is not a positive integer.
+            ValueError: If a customizable key uses `idx` or `idx_vector`, collides
+                with an identity column, or shares its value with another key, or
+                if `to_keep_schema` uses one of those columns (see `GoldDoerWithTable`).
         """
-        self.table_path = table_path
         self.vectorizer = vectorizer
-        self.collate_fn = collate_fn
         self.data_key = data_key
         self.target_key = target_key
-        self.label_key = label_key
         self.target_to_label = target_to_label
         self.exclude_labels = exclude_labels
         self.exclude_full_zero_target = exclude_full_zero_target
         self.merge_multilabels = merge_multilabels
         self.vectorized_key = vectorized_key
-        self.to_keep_schema = to_keep_schema
-        self.min_pxt_insert_size = min_pxt_insert_size
-        self.batch_size = batch_size
-        self.num_workers = num_workers
-        self.allow_existing = allow_existing
-        self.distribute = distribute
-        self.drop_table = drop_table
-        self.max_batches = max_batches
+        if distribute:
+            raise NotImplementedError(
+                "Distributed processing is not implemented for GoldVectorizer."
+            )
+        self._distribute = distribute
+        validate_scalar(
+            estimation_time_batch_count,
+            "estimation_time_batch_count",
+            kind="integer",
+            require_nonnegative=True,
+            allow_zero=False,
+        )
+        self.estimation_time_batch_count = estimation_time_batch_count
+        super().__init__(
+            allow_existing=allow_existing,
+            drop_table=drop_table,
+            max_batches=max_batches,
+            collate_fn=collate_fn,
+            to_keep_schema=to_keep_schema,
+            min_pxt_insert_size=min_pxt_insert_size,
+            batch_size=batch_size,
+            num_workers=num_workers,
+            table_path=table_path,
+            label_key=label_key,
+        )
+
+    @property
+    def distribute(self) -> bool:
+        """Whether distributed processing is enabled."""
+        return self._distribute
+
+    @distribute.setter
+    def distribute(self, value: bool) -> None:
+        """Set whether distributed processing is enabled.
+
+        Raises:
+            NotImplementedError: If `value` is True.
+
+        """
+        if value:
+            raise NotImplementedError(
+                "Distributed processing is not implemented for GoldVectorizer."
+            )
+        self._distribute = value
 
     def vectorize_in_dataset(
         self,
         to_vectorize: Dataset | Table,
+        restrict_to: set[int] | None = None,
     ) -> GoldPxtTorchDataset:
         """Extract and flatten vectors from samples and return results as a GoldPxtTorchDataset.
 
         The vectorization process extracts and flattens vectors from the provided dataset or table
-        using the `TensorVectorizer` instance and stores them in a PixelTable table specified by `table_path`.
+        using the `GoldTensorVectorizationTool` instance and stores them in a PixelTable table specified by `table_path`.
         The resulting vectors are stored in the column specified by `vectorized_key`.
 
         This is a convenience wrapper that runs `vectorize_in_table` to populate
@@ -559,14 +691,19 @@ class GoldVectorizer:
         Args:
             to_vectorize: Dataset or Table to be vectorized. If a Dataset is provided, each item should be a
                 dictionary with at least the key specified by `data_key` after applying the collate_fn.
-                If the collate_fn is None, the dataset is expected to directly provide such batches. If a Table is provided,
+                If a Table is provided,
                 it should contain both 'idx' and `data_key` columns.
+            restrict_to: Optional set of sample indices (`idx`) to restrict the
+                vectorization to. If provided, only the selected samples will be vectorized.
 
         Returns:
             A GoldPxtTorchDataset containing at least the vectorized data in the `vectorized_key` key
                 and `idx` (index of the sample) and `idx_vector` (index of the vector) keys as well.
         """
-        vectorized_table = self.vectorize_in_table(to_vectorize)
+        vectorized_table = self.vectorize_in_table(
+            to_vectorize,
+            restrict_to=restrict_to,
+        )
 
         vectorized_dataset = GoldPxtTorchDataset(vectorized_table, keep_cache=True)
 
@@ -578,11 +715,12 @@ class GoldVectorizer:
     def vectorize_in_table(
         self,
         to_vectorize: Dataset | Table,
+        restrict_to: set[int] | None = None,
     ) -> Table:
         """Extract and flatten vectors from samples and store results in a PixelTable table.
 
         The vectorization process extracts and flattens vectors from the provided dataset or table
-        using the `TensorVectorizer` instance and stores them in a PixelTable table specified by `table_path`.
+        using the `GoldTensorVectorizationTool` instance and stores them in a PixelTable table specified by `table_path`.
         The resulting vectors are stored in the column specified by `vectorized_key`.
 
         This method is idempotent (i.e., failure proof), meaning that if it is called
@@ -592,8 +730,10 @@ class GoldVectorizer:
         Args:
             to_vectorize: Dataset or Table to be vectorized. If a Dataset is provided, each item should be a
                 dictionary with at least the key specified by `data_key` after applying the collate_fn.
-                If the collate_fn is None, the dataset is expected to directly provide such batches. If a Table is provided,
+                If a Table is provided,
                 it should contain both 'idx' and `data_key` columns.
+            restrict_to: Optional set of sample indices (`idx`) to restrict the
+                vectorization to. If provided, only the selected samples will be vectorized.
 
         Returns:
             A PixelTable Table containing at least the vectorized data in the `vectorized_key` column
@@ -634,12 +774,17 @@ class GoldVectorizer:
             )
 
             if vectorized_table.count() > 0 and "idx" in to_vectorize.columns():
-                to_vectorize_indices = set(
-                    [
-                        row["idx"]
-                        for row in to_vectorize.select(to_vectorize.idx).collect()
-                    ]
-                )
+                source_for_indices: Table | Query = to_vectorize
+                if restrict_to is not None:
+                    source_for_indices = to_vectorize.where(
+                        to_vectorize.idx.isin(restrict_to)
+                    )
+                to_vectorize_indices = {
+                    row["idx"]
+                    for row in source_for_indices.select(to_vectorize.idx)
+                    .distinct()
+                    .collect()
+                }
                 already_vectorized = set(
                     [
                         row["idx"]
@@ -663,11 +808,13 @@ class GoldVectorizer:
 
         if self.distribute:
             vectorized = self._distributed_vectorize(
-                vectorized_table, to_vectorize_dataset
+                vectorized_table, to_vectorize_dataset, restrict_to=restrict_to
             )
         else:
             vectorized = self._sequential_vectorize(
-                vectorized_table, to_vectorize_dataset
+                vectorized_table,
+                to_vectorize_dataset,
+                restrict_to=restrict_to,
             )
 
         logger.info(
@@ -697,7 +844,7 @@ class GoldVectorizer:
             logger.info(f"Add the Vectorized column in {self.table_path}")
             sample = get_sample_row_from_idx(
                 to_vectorize,
-                collate_fn=pxt_torch_dataset_collate_fn,
+                collate_fn=collate_keeping_sequences_as_sequences,
                 expected_keys=[self.data_key],
             )
             vectorized = self.vectorizer.vectorize(
@@ -761,7 +908,7 @@ class GoldVectorizer:
         return vectorized_table
 
     def _get_vectorized_valid_table(self, old_vectorized_table: Table | None) -> Table:
-        minimal_schema = self._MINIMAL_SCHEMA
+        minimal_schema = self._MINIMAL_SCHEMA.copy()
         if self.to_keep_schema is not None:
             minimal_schema |= self.to_keep_schema
 
@@ -777,12 +924,14 @@ class GoldVectorizer:
         self,
         vectorized_table: Table,
         to_vectorize_dataset: Dataset,
+        restrict_to: set[int] | None = None,
     ) -> Table:
         """Run distributed vectorization process (not implemented).
 
         Args:
             vectorized_table: The table to store vectorized outputs.
             to_vectorize_dataset: The dataset to vectorize.
+            restrict_to: Optional set of sample indices to restrict to.
 
         Returns:
             The populated vectorized table.
@@ -792,20 +941,87 @@ class GoldVectorizer:
         """
         raise NotImplementedError("Distributed Vectorization is not implemented yet.")
 
+    def _compute_batch(
+        self,
+        batch: dict[str, Any],
+        batch_idx: int,
+        start_idx: int,
+        not_empty: bool,
+        already_vectorized: set[int],
+        restrict_to: set[int] | None = None,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Process a single batch: assign indices, filter, vectorize, and prepare for insertion."""
+        if "idx" not in batch:
+            starts = batch_idx * self.batch_size
+            batch["idx"] = [starts + idx for idx in range(len(batch[self.data_key]))]
+
+        if restrict_to is not None:
+            to_remove = {
+                int(idx.item()) if isinstance(idx, torch.Tensor) else int(idx)
+                for idx in batch["idx"]
+            } - restrict_to
+            if to_remove:
+                batch = filter_batch_from_indices(batch, to_remove)
+
+                if len(batch) == 0:
+                    return [], start_idx
+
+        if not_empty:
+            batch = filter_batch_from_indices(batch, already_vectorized)
+            if not batch:
+                return [], start_idx
+
+        already_vectorized.update(
+            [
+                int(idx.item()) if isinstance(idx, torch.Tensor) else int(idx)
+                for idx in batch["idx"]
+            ]
+        )
+
+        to_keep_keys = (
+            list(self.to_keep_schema.keys()) if self.to_keep_schema is not None else []
+        )
+        batch = vectorize_and_unwrap_in_batch(
+            batch=batch,
+            vectorizer=self.vectorizer,
+            data_key=self.data_key,
+            vectorized_key=self.vectorized_key,
+            target_key=self.target_key,
+            to_keep=to_keep_keys,
+            starts=start_idx,
+            target_to_label=self.target_to_label,
+            merge_multilabels=self.merge_multilabels,
+            label_key=self.label_key,
+            exclude_full_zero_target=self.exclude_full_zero_target,
+            exclude_labels=self.exclude_labels,
+        )
+
+        if not batch:
+            return [], start_idx
+
+        start_idx = max(batch["idx_vector"]) + 1
+
+        to_insert_keys = [self.vectorized_key, "idx"] + to_keep_keys
+        batch_as_list = make_batch_ready_for_table(batch, to_insert_keys, "idx_vector")
+
+        return batch_as_list, start_idx
+
     def _sequential_vectorize(
         self,
         vectorized_table: Table,
         to_vectorize_dataset: Dataset,
+        restrict_to: set[int] | None = None,
     ) -> Table:
         """Run sequential (single-process) vectorization process.
 
         This private method processes the dataset in batches, applies vectorization using
-        the TensorVectorizer, and stores the results in the vectorized table. It is idempotent
+        the GoldTensorVectorizationTool, and stores the results in the vectorized table. It is idempotent
         and will skip samples that have already been vectorized.
 
         Args:
             vectorized_table: The table to store vectorized outputs.
             to_vectorize_dataset: The dataset to vectorize.
+            restrict_to: Optional set of sample indices to restrict to.
 
         Returns:
             The populated vectorized table.
@@ -860,62 +1076,12 @@ class GoldVectorizer:
             if self.max_batches is not None and batch_idx >= self.max_batches:
                 break
 
-            # add idx if it is not provided by the dataset
-            if "idx" not in batch:
-                starts = batch_idx * self.batch_size
-                batch["idx"] = [
-                    starts + idx for idx in range(len(batch[self.data_key]))
-                ]
-
-            # Keep only not yet described samples in the batch
-            if not_empty:
-                batch = filter_batch_from_indices(
-                    batch,
-                    already_vectorized,
-                )
-
-                if len(batch) == 0:
-                    continue  # all samples already described
-
-            already_vectorized.update(
-                [
-                    idx.item() if isinstance(idx, torch.Tensor) else idx
-                    for idx in batch["idx"]
-                ]
+            batch_as_list, start_idx = self._compute_batch(
+                batch, batch_idx, start_idx, not_empty, already_vectorized, restrict_to
             )
 
-            # vectorize data
-            to_keep_keys = (
-                list(self.to_keep_schema.keys())
-                if self.to_keep_schema is not None
-                else []
-            )
-            batch = vectorize_and_unwrap_in_batch(
-                batch=batch,
-                vectorizer=self.vectorizer,
-                data_key=self.data_key,
-                vectorized_key=self.vectorized_key,
-                target_key=self.target_key,
-                to_keep=to_keep_keys,
-                starts=start_idx,
-                target_to_label=self.target_to_label,
-                merge_multilabels=self.merge_multilabels,
-                label_key=self.label_key,
-                exclude_full_zero_target=self.exclude_full_zero_target,
-                exclude_labels=self.exclude_labels,
-            )
-
-            if not batch:
+            if not batch_as_list:
                 continue
-
-            start_idx = max(batch["idx_vector"]) + 1
-
-            to_insert_keys = [self.vectorized_key, "idx"] + to_keep_keys
-            batch_as_list = make_batch_ready_for_table(
-                batch,
-                to_insert_keys,
-                "idx_vector",
-            )
 
             ready_to_insert.extend(batch_as_list)
             if len(ready_to_insert) >= self.min_pxt_insert_size:
@@ -926,6 +1092,78 @@ class GoldVectorizer:
             vectorized_table.batch_update(ready_to_insert, if_not_exists="insert")
 
         return vectorized_table
+
+    def estimate_computation_time(self, dataset: Dataset) -> float | None:
+        """Estimate the remaining computation time for vectorizing a dataset.
+
+        Times `self.estimation_time_batch_count` initial batches — including data loading,
+        preprocessing, and vectorization — running the exact same steps as
+        `_sequential_vectorize` (via `_compute_batch`), then extrapolates if the dataset's
+        size is known. Samples already stored in the vectorized table at `self.table_path`
+        are not counted, as `_sequential_vectorize` skips them when resuming.
+
+        When the vectorizer includes a random filter, its generator state is restored
+        afterwards so the timed batches do not change later vector selection.
+
+        Args:
+            dataset: The Dataset to estimate the vectorization time for.
+
+        Returns:
+            The estimated remaining computation time in seconds, or None when no
+                estimate is possible: an empty dataset returns None, and a dataset of
+                unknown size returns None after logging its average time per batch.
+
+        """
+        random_filter = self.vectorizer.random
+        generator_state = (
+            random_filter.generator_state if random_filter is not None else None
+        )
+        try:
+            dataloader = DataLoader(
+                dataset,
+                batch_size=self.batch_size,
+                num_workers=self.num_workers,
+                collate_fn=self.collate_fn,
+            )
+
+            start_idx = 0
+            batch_idx = 0
+            already_vectorized: set[int] = set()
+            batches_measured = 0
+
+            start = time.perf_counter()
+            for batch in islice(dataloader, self.estimation_time_batch_count):
+                self._compute_batch(
+                    batch, batch_idx, start_idx, False, already_vectorized
+                )
+                batches_measured += 1
+            elapsed = time.perf_counter() - start
+
+            if batches_measured == 0:
+                return None
+
+            avg_time_per_batch = elapsed / batches_measured
+
+            if hasattr(dataset, "__len__"):
+                table = pxt.get_table(self.table_path, if_not_exists="ignore")
+                already_computed = 0
+                if table is not None and self.vectorized_key in table.columns():
+                    already_computed = count_computed_elements(
+                        table,
+                        get_expr_from_column_name(table, self.vectorized_key),
+                        table.idx,
+                    )
+                remaining = max(len(dataset) - already_computed, 0)
+                total_batches = math.ceil(remaining / self.batch_size)
+                return avg_time_per_batch * total_batches
+
+            logger.info(
+                f"Goldvectorizer: average computation time per batch: {avg_time_per_batch:.4f}s"
+            )
+            return None
+        finally:
+            if random_filter is not None and generator_state is not None:
+                random_filter.update_generator_state(generator_state)
 
 
 def unwrap_vectors_in_batch(
@@ -1003,7 +1241,7 @@ def unwrap_vectors_in_batch(
 
 def vectorize_and_unwrap_in_batch(
     batch: dict[str, Any],
-    vectorizer: TensorVectorizer,
+    vectorizer: GoldTensorVectorizationTool,
     data_key: str,
     vectorized_key: str,
     target_key: str | None = None,
@@ -1018,11 +1256,11 @@ def vectorize_and_unwrap_in_batch(
     """Vectorize a batch and insert the results into a PixelTable table.
 
     This function vectorizes the data in the provided batch using the specified
-    TensorVectorizer and inserts the resulting vectors into the given PixelTable table.
+    GoldTensorVectorizationTool and inserts the resulting vectors into the given PixelTable table.
 
     Args:
         batch: The batch dictionary containing data to vectorize.
-        vectorizer: The TensorVectorizer instance to use for vectorization.
+        vectorizer: The GoldTensorVectorizationTool instance to use for vectorization.
         data_key: Key in the batch dictionary that contains the data to vectorize.
         vectorized_key: Column name to store the resulting vectors in the PixelTable table.
         target_key: Optional key in the batch dictionary containing the target used to filter vectors.

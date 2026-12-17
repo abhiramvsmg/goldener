@@ -1,14 +1,18 @@
+import logging
 from collections import defaultdict
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import torch
 
 import pixeltable as pxt
+from pixeltable import Error
 
 from goldener.describe import GoldDescriptor
 from goldener.embed import GoldTorchEmbeddingToolConfig, GoldTorchEmbeddingTool
-from goldener.vectorize import TensorVectorizer
+from goldener.torch_utils import collate_keeping_sequences_as_sequences
+from goldener.vectorize import GoldTensorVectorizationTool
 
 
 class DummyModel(torch.nn.Module):
@@ -32,7 +36,7 @@ def embedder():
 
 @pytest.fixture
 def vectorizer():
-    return TensorVectorizer()
+    return GoldTensorVectorizationTool()
 
 
 class DummyDataset:
@@ -65,8 +69,91 @@ class DummyMultiSizeDataset:
 
 
 class TestGoldDescriptor:
-    def test_simple_describe_in_table(self, embedder):
+    def setup_method(self):
         pxt.drop_dir("unit_test", force=True)
+        pxt.create_dir("unit_test", if_exists="ignore")
+
+    def teardown_method(self):
+        pxt.drop_dir("unit_test", force=True)
+
+    def test_distribute_cannot_be_enabled(self, embedder):
+        error = "Distributed processing is not implemented for GoldDescriptor"
+        with pytest.raises(NotImplementedError, match=error):
+            GoldDescriptor(
+                table_path="unit_test.test_distribute",
+                embedder=embedder,
+                distribute=True,
+            )
+
+        descriptor = GoldDescriptor(
+            table_path="unit_test.test_distribute",
+            embedder=embedder,
+        )
+        assert descriptor.distribute is False
+
+        with pytest.raises(NotImplementedError, match=error):
+            descriptor.distribute = True
+        assert descriptor.distribute is False
+
+    @pytest.mark.parametrize(
+        "kwargs, match",
+        [
+            pytest.param(
+                {"description_key": "idx"},
+                r"description_key='idx' collides with the identity column",
+                id="key_is_identity",
+            ),
+            pytest.param(
+                {"description_key": "idx_vector"},
+                r"description_key='idx_vector' collides with the identity column "
+                r"'idx_vector'\.",
+                id="reserved_idx_vector_merged_with_schema",
+            ),
+            pytest.param(
+                {"data_key": "embeddings"},
+                r"share the same column name: 'embeddings'",
+                id="duplicate_keys",
+            ),
+            pytest.param(
+                {"to_keep_schema": {"idx": pxt.Int}},
+                r"cannot redefine the identity columns \['idx'\]",
+                id="kept_identity",
+            ),
+        ],
+    )
+    def test_rejects_column_name_collisions(self, embedder, kwargs, match):
+        with pytest.raises(ValueError, match=match):
+            GoldDescriptor(
+                table_path="unit_test.test_collisions", embedder=embedder, **kwargs
+            )
+
+    def test_estimation_time_batch_count_must_be_positive(self, embedder):
+        with pytest.raises(
+            ValueError, match="estimation_time_batch_count must be a positive integer"
+        ):
+            GoldDescriptor(
+                table_path="unit_test.test_estimation_time_batch_count",
+                embedder=embedder,
+                estimation_time_batch_count=0,
+            )
+
+        with pytest.raises(
+            ValueError, match="estimation_time_batch_count must be a positive integer"
+        ):
+            GoldDescriptor(
+                table_path="unit_test.test_estimation_time_batch_count",
+                embedder=embedder,
+                estimation_time_batch_count=-1,
+            )
+
+        descriptor = GoldDescriptor(
+            table_path="unit_test.test_estimation_time_batch_count",
+            embedder=embedder,
+            estimation_time_batch_count=3,
+        )
+        assert descriptor.estimation_time_batch_count == 3
+
+    def test_simple_describe_in_table(self, embedder):
         desc = GoldDescriptor(
             table_path="unit_test.test_describe",
             embedder=embedder,
@@ -84,11 +171,7 @@ class TestGoldDescriptor:
             assert row["embeddings"].shape == (4, 8, 8)
             assert row["label"] == "dummy"
 
-        pxt.drop_dir("unit_test", force=True)
-
     def test_describe_in_table_without_idx(self, embedder):
-        pxt.drop_dir("unit_test", force=True)
-
         def collate_fn(batch):
             data = torch.stack([b["data"] for b in batch], dim=0)
             return {"data": data}
@@ -110,11 +193,7 @@ class TestGoldDescriptor:
             assert row["idx"] == i
             assert row["embeddings"].shape == (4, 8, 8)
 
-        pxt.drop_dir("unit_test", force=True)
-
     def test_describe_in_table_with_non_dict_item(self, embedder):
-        pxt.drop_dir("unit_test", force=True)
-
         desc = GoldDescriptor(
             table_path="unit_test.test_describe",
             embedder=embedder,
@@ -125,11 +204,7 @@ class TestGoldDescriptor:
         with pytest.raises(ValueError, match="Sample must be a dictionary"):
             desc.describe_in_table(DummyDataset())
 
-        pxt.drop_dir("unit_test", force=True)
-
     def test_describe_in_table_with_missing_data_key(self, embedder):
-        pxt.drop_dir("unit_test", force=True)
-
         desc = GoldDescriptor(
             table_path="unit_test.test_describe",
             embedder=embedder,
@@ -142,11 +217,7 @@ class TestGoldDescriptor:
                 DummyDataset(),
             )
 
-        pxt.drop_dir("unit_test", force=True)
-
     def test_describe_in_table_with_collate_fn(self, embedder):
-        pxt.drop_dir("unit_test", force=True)
-
         def collate_fn(batch):
             data = torch.stack([b["data"] for b in batch], dim=0)
             idxs = [b["idx"] for b in batch]
@@ -178,11 +249,7 @@ class TestGoldDescriptor:
             elif col_name == "idx":
                 assert col_dict["type_"] == "Required[Int]"
 
-        pxt.drop_dir("unit_test", force=True)
-
     def test_describe_in_table_with_max_batches(self, embedder):
-        pxt.drop_dir("unit_test", force=True)
-
         desc = GoldDescriptor(
             table_path="unit_test.test_describe",
             embedder=embedder,
@@ -199,11 +266,7 @@ class TestGoldDescriptor:
         for i, row in enumerate(table.collect()):
             assert row["idx"] == i
 
-        pxt.drop_dir("unit_test", force=True)
-
     def test_describe_in_table_with_table_input(self, embedder):
-        pxt.drop_dir("unit_test", force=True)
-
         src_path = "unit_test.src_table_input"
         desc_path = "unit_test.test_describe_from_table"
 
@@ -212,7 +275,6 @@ class TestGoldDescriptor:
             {"idx": 1, "data": torch.zeros(3, 8, 8).numpy(), "label": "dummy"},
         ]
 
-        pxt.create_dir("unit_test", if_exists="ignore")
         src_table = pxt.create_table(
             src_path, source=source_rows, if_exists="replace_force"
         )
@@ -236,11 +298,50 @@ class TestGoldDescriptor:
             assert row["embeddings"].shape == (4, 8, 8)
             assert row["label"] == "dummy"
 
-        pxt.drop_dir("unit_test", force=True)
+    def test_describe_from_dataset_with_restrict_to(self, embedder):
+        desc = GoldDescriptor(
+            table_path="unit_test.test_describe_restrict",
+            embedder=embedder,
+            batch_size=2,
+            collate_fn=None,
+            device=torch.device("cpu"),
+            allow_existing=False,
+        )
+
+        description_table = desc.describe_in_table(
+            DummyDataset(dataset_len=6), restrict_to={1, 4}
+        )
+
+        assert description_table.count() == 2
+        assert {row["idx"] for row in description_table.collect()} == {1, 4}
+
+    def test_describe_from_table_with_restrict_to_from_table(self, embedder):
+        src_path = "unit_test.src_table_restrict"
+        desc_path = "unit_test.test_describe_restrict_from_table"
+
+        source_rows = [
+            {"idx": idx, "data": torch.zeros(3, 8, 8).numpy(), "label": "dummy"}
+            for idx in range(6)
+        ]
+        src_table = pxt.create_table(
+            src_path, source=source_rows, if_exists="replace_force"
+        )
+
+        desc = GoldDescriptor(
+            table_path=desc_path,
+            embedder=embedder,
+            batch_size=2,
+            collate_fn=None,
+            device=torch.device("cpu"),
+            allow_existing=False,
+        )
+
+        description_table = desc.describe_in_table(src_table, restrict_to={1, 4})
+
+        assert description_table.count() == 2
+        assert {row["idx"] for row in description_table.collect()} == {1, 4}
 
     def test_describe_in_table_after_restart(self, embedder):
-        pxt.drop_dir("unit_test", force=True)
-
         desc = GoldDescriptor(
             table_path="unit_test.test_describe",
             embedder=embedder,
@@ -264,11 +365,7 @@ class TestGoldDescriptor:
             assert row["idx"] == i
             assert row["embeddings"].shape == (4, 8, 8)
 
-        pxt.drop_dir("unit_test", force=True)
-
     def test_describe_in_table_after_restart_with_restart_disallowed(self, embedder):
-        pxt.drop_dir("unit_test", force=True)
-
         desc = GoldDescriptor(
             table_path="unit_test.test_describe",
             embedder=embedder,
@@ -286,11 +383,7 @@ class TestGoldDescriptor:
         ):
             desc.describe_in_table(dataset)
 
-        pxt.drop_dir("unit_test", force=True)
-
     def test_describe_in_dataset(self, embedder):
-        pxt.drop_dir("unit_test", force=True)
-
         desc = GoldDescriptor(
             table_path="unit_test.test_describe",
             embedder=embedder,
@@ -309,11 +402,7 @@ class TestGoldDescriptor:
 
         dataset.keep_cache = False
 
-        pxt.drop_dir("unit_test", force=True)
-
     def test_describe_in_dataset_from_table(self, embedder):
-        pxt.drop_dir("unit_test", force=True)
-
         src_path = "unit_test.src_table_input"
 
         source_rows = [
@@ -321,7 +410,6 @@ class TestGoldDescriptor:
             {"idx": 1, "data": torch.zeros(3, 8, 8).numpy(), "label": "dummy"},
         ]
 
-        pxt.create_dir("unit_test", if_exists="ignore")
         src_table = pxt.create_table(
             src_path, source=source_rows, if_exists="replace_force"
         )
@@ -344,13 +432,9 @@ class TestGoldDescriptor:
 
         dataset.keep_cache = False
 
-        pxt.drop_dir("unit_test", force=True)
-
     def test_simple_describe_in_table_from_dataset_with_target(
         self, embedder, vectorizer
     ):
-        pxt.drop_dir("unit_test", force=True)
-
         desc = GoldDescriptor(
             table_path="unit_test.test_describe",
             embedder=embedder,
@@ -369,13 +453,9 @@ class TestGoldDescriptor:
             assert row["embeddings"].shape == (4,)
             assert row["label"] == "dummy"
 
-        pxt.drop_dir("unit_test", force=True)
-
     def test_simple_describe_in_table_from_dataset_with_target_and_collatefn(
         self, embedder, vectorizer
     ):
-        pxt.drop_dir("unit_test", force=True)
-
         def collate_fn(batch):
             data = torch.stack([b["data"] for b in batch], dim=0)
             idxs = [b["idx"] for b in batch]
@@ -401,10 +481,7 @@ class TestGoldDescriptor:
             assert row["embeddings"].shape == (4,)
             assert row["label"] == "dummy"
 
-        pxt.drop_dir("unit_test", force=True)
-
     def test_describe_in_table_from_table_with_vectorizer(self, embedder, vectorizer):
-        pxt.drop_dir("unit_test", force=True)
         desc = GoldDescriptor(
             table_path="unit_test.test_describe",
             embedder=embedder,
@@ -425,11 +502,7 @@ class TestGoldDescriptor:
 
         assert set([row["idx"] for row in table.collect()]) == {0, 1}
 
-        pxt.drop_dir("unit_test", force=True)
-
     def test_describe_in_dataset_from_table_with_vectorizer(self, embedder, vectorizer):
-        pxt.drop_dir("unit_test", force=True)
-
         src_path = "unit_test.src_table_input"
 
         source_rows = [
@@ -437,7 +510,6 @@ class TestGoldDescriptor:
             {"idx": 1, "data": torch.zeros(3, 8, 8).numpy(), "label": "dummy"},
         ]
 
-        pxt.create_dir("unit_test", if_exists="ignore")
         src_table = pxt.create_table(
             src_path, source=source_rows, if_exists="replace_force"
         )
@@ -461,13 +533,9 @@ class TestGoldDescriptor:
 
         dataset.keep_cache = False
 
-        pxt.drop_dir("unit_test", force=True)
-
     def test_describe_in_dataset_from_table_with_vectorizer_and_target(
         self, embedder, vectorizer
     ):
-        pxt.drop_dir("unit_test", force=True)
-
         src_path = "unit_test.src_table_input"
 
         source_rows = [
@@ -485,7 +553,6 @@ class TestGoldDescriptor:
             },
         ]
 
-        pxt.create_dir("unit_test", if_exists="ignore")
         src_table = pxt.create_table(
             src_path, source=source_rows, if_exists="replace_force"
         )
@@ -509,13 +576,9 @@ class TestGoldDescriptor:
 
         dataset.keep_cache = False
 
-        pxt.drop_dir("unit_test", force=True)
-
     def test_describe_in_dataset_from_table_with_excluded_label(
         self, embedder, vectorizer
     ):
-        pxt.drop_dir("unit_test", force=True)
-
         src_path = "unit_test.src_table_input"
 
         source_rows = [
@@ -533,7 +596,6 @@ class TestGoldDescriptor:
             },
         ]
 
-        pxt.create_dir("unit_test", if_exists="ignore")
         src_table = pxt.create_table(
             src_path, source=source_rows, if_exists="replace_force"
         )
@@ -560,19 +622,14 @@ class TestGoldDescriptor:
 
         dataset.keep_cache = False
 
-        pxt.drop_dir("unit_test", force=True)
-
     def test_describe_in_dataset_from_table_with_vectorizer_and_multitarget(
         self, embedder, vectorizer
     ):
-        pxt.drop_dir("unit_test", force=True)
-
         src_path = "unit_test.src_table_input"
 
         target = torch.zeros(1, 8, 8).numpy()
         target[0, 0, 0] = 25
 
-        pxt.create_dir("unit_test", if_exists="ignore")
         src_table = pxt.create_table(
             src_path,
             schema={
@@ -649,19 +706,14 @@ class TestGoldDescriptor:
             assert row["embeddings"].shape == (4,)
             assert row["label"] in ("class_1", "class_2")
 
-        pxt.drop_dir("unit_test", force=True)
-
     def test_describe_in_dataset_from_table_with_vectorizer_and_merge_multilabel(
         self, embedder, vectorizer
     ):
-        pxt.drop_dir("unit_test", force=True)
-
         src_path = "unit_test.src_table_input"
 
         target = torch.zeros(1, 8, 8).numpy()
         target[0, 0, 0] = 25
 
-        pxt.create_dir("unit_test", if_exists="ignore")
         src_table = pxt.create_table(
             src_path,
             schema={
@@ -739,13 +791,9 @@ class TestGoldDescriptor:
             assert row["embeddings"].shape == (4,)
             assert row["label"] == "class_1_class_2"
 
-        pxt.drop_dir("unit_test", force=True)
-
     def test_describe_in_dataset_from_table_with_vectorizer_and_multitarget_without_zeros(
         self, embedder, vectorizer
     ):
-        pxt.drop_dir("unit_test", force=True)
-
         src_path = "unit_test.src_table_input"
 
         target = torch.zeros(1, 8, 8).numpy()
@@ -770,7 +818,6 @@ class TestGoldDescriptor:
             },
         ]
 
-        pxt.create_dir("unit_test", if_exists="ignore")
         src_table = pxt.create_table(
             src_path, source=source_rows, if_exists="replace_force"
         )
@@ -795,15 +842,75 @@ class TestGoldDescriptor:
             assert row["idx"] in (0, 1)
             assert row["embeddings"].shape == (4,)
 
-        pxt.drop_dir("unit_test", force=True)
+    def test_describe_in_table_with_plain_multilabel_and_default_collate(
+        self, embedder, vectorizer
+    ):
+        """Regression test for #202.
 
-    def test_describe_in_table_after_restart_with_vectorizer(self, embedder):
-        pxt.drop_dir("unit_test", force=True)
+        When collate_fn is left at its default (None), PyTorch's own
+        default_collate transposes list-valued batch fields (like a
+        multi-label list) across the batch dimension instead of keeping
+        one list per sample. Each sample then silently loses all but one
+        of its labels.
+        """
+
+        class MultiLabelDataset:
+            def __len__(self):
+                return 2
+
+            def __getitem__(self, idx):
+                return {
+                    "data": torch.zeros(3, 8, 8),
+                    "idx": idx,
+                    "label": ["class_1", "class_2"],
+                }
+
+        desc = GoldDescriptor(
+            table_path="unit_test.test_describe_multilabel",
+            embedder=embedder,
+            vectorizer=vectorizer,
+            label_key="label",
+            to_keep_schema={"label": pxt.String},
+            batch_size=2,
+            collate_fn=None,
+            device=torch.device("cpu"),
+            allow_existing=False,
+            drop_table=True,
+        )
+
+        description = desc.describe_in_table(MultiLabelDataset())
+
+        labels_by_idx = defaultdict(set)
+        for row in description.collect():
+            labels_by_idx[row["idx"]].add(row["label"])
+
+        assert labels_by_idx[0] == {"class_1", "class_2"}
+        assert labels_by_idx[1] == {"class_1", "class_2"}
+
+    def test_collate_fn_defaults_to_collate_keeping_sequences_as_sequences(
+        self, embedder
+    ):
+        desc = GoldDescriptor(
+            table_path="unit_test.test_describe",
+            embedder=embedder,
+        )
+        assert desc.collate_fn is collate_keeping_sequences_as_sequences
+
+        def custom_collate_fn(batch):
+            return batch
 
         desc = GoldDescriptor(
             table_path="unit_test.test_describe",
             embedder=embedder,
-            vectorizer=TensorVectorizer(),
+            collate_fn=custom_collate_fn,
+        )
+        assert desc.collate_fn is custom_collate_fn
+
+    def test_describe_in_table_after_restart_with_vectorizer(self, embedder):
+        desc = GoldDescriptor(
+            table_path="unit_test.test_describe",
+            embedder=embedder,
+            vectorizer=GoldTensorVectorizationTool(),
             batch_size=2,
             collate_fn=None,
             device=torch.device("cpu"),
@@ -824,10 +931,7 @@ class TestGoldDescriptor:
             assert row["idx_vector"] == i
             assert row["embeddings"].shape == (4,)
 
-        pxt.drop_dir("unit_test", force=True)
-
     def test_describe_with_force_fix_description_false(self, embedder):
-        pxt.drop_dir("unit_test", force=True)
         desc = GoldDescriptor(
             table_path="unit_test.test_describe",
             embedder=embedder,
@@ -842,4 +946,148 @@ class TestGoldDescriptor:
         rows = table.collect()
         assert rows[0]["embeddings"].shape != rows[1]["embeddings"].shape
 
+
+class TestEstimateComputationTime:
+    def setup_method(self):
         pxt.drop_dir("unit_test", force=True)
+        pxt.create_dir("unit_test", if_exists="ignore")
+
+    def teardown_method(self):
+        pxt.drop_dir("unit_test", force=True)
+
+    def test_returns_none_when_dataset_size_unknown(self, embedder, caplog):
+        from torch.utils.data import IterableDataset
+
+        class NoLenDataset(IterableDataset):
+            def __init__(self):
+                self.data = [{"data": torch.zeros(3, 8, 8), "idx": i} for i in range(4)]
+
+            def __iter__(self):
+                return iter(self.data)
+
+        desc = GoldDescriptor(
+            table_path="unit_test.describe_estimate_nolen",
+            embedder=embedder,
+            batch_size=2,
+        )
+
+        with caplog.at_level(logging.INFO):
+            estimate = desc.estimate_computation_time(NoLenDataset())
+
+        assert estimate is None
+        assert "GoldDescriptor: average computation time per batch" in caplog.text
+
+    def test_returns_none_when_dataset_is_empty(self, embedder):
+        desc = GoldDescriptor(
+            table_path="unit_test.describe_estimate_empty",
+            embedder=embedder,
+            batch_size=2,
+        )
+        dataset = DummyDataset(dataset_len=0)
+
+        estimate = desc.estimate_computation_time(dataset)
+
+        assert estimate is None
+
+    @pytest.mark.parametrize(
+        ("max_batches", "remaining_batches"),
+        [(None, 5), (2, 3)],
+        ids=["no_table_yet", "partly_described"],
+    )
+    def test_returns_estimate_when_dataset_size_known(
+        self, embedder, monkeypatch, max_batches, remaining_batches
+    ):
+        desc = GoldDescriptor(
+            table_path="unit_test.describe_estimate_already_computed",
+            embedder=embedder,
+            batch_size=2,
+            max_batches=max_batches,
+        )
+        if max_batches is not None:
+            desc.describe_in_dataset(DummyDataset(dataset_len=10))
+
+        ticks = iter([0.0, 1.0])
+        monkeypatch.setattr(
+            "goldener.describe.time",
+            SimpleNamespace(perf_counter=lambda: next(ticks)),
+        )
+        estimate = desc.estimate_computation_time(DummyDataset(dataset_len=10))
+
+        assert estimate == pytest.approx(
+            remaining_batches / desc.estimation_time_batch_count
+        )
+
+    def test_returns_estimate_from_table_input(self, embedder):
+        sample = [
+            {"data": np.zeros((3, 8, 8), dtype=np.float32), "idx": i} for i in range(4)
+        ]
+        source_table = pxt.create_table(
+            "unit_test.describe_estimate_source",
+            source=sample,
+            if_exists="replace_force",
+        )
+
+        desc = GoldDescriptor(
+            table_path="unit_test.describe_estimate_table",
+            embedder=embedder,
+            batch_size=2,
+        )
+
+        estimate = desc.estimate_computation_time(source_table)
+
+        assert estimate is not None
+        assert estimate > 0
+
+    def test_estimation_time_batch_count_is_respected(self, embedder):
+        class CountingEmbedder:
+            def __init__(self, embedder):
+                self.embedder = embedder
+                self.calls = 0
+
+            def embed_and_fuse(self, data):
+                self.calls += 1
+                return self.embedder.embed_and_fuse(data)
+
+        counting_embedder = CountingEmbedder(embedder)
+        desc = GoldDescriptor(
+            table_path="unit_test.describe_estimate_count",
+            embedder=counting_embedder,
+            batch_size=2,
+            estimation_time_batch_count=3,
+        )
+
+        estimate = desc.estimate_computation_time(DummyDataset(dataset_len=10))
+
+        assert estimate is not None
+        assert counting_embedder.calls == 3
+
+    def test_estimation_does_not_create_or_fill_the_description_table(self, embedder):
+        table_path = "unit_test.describe_estimate_no_side_effect"
+
+        desc = GoldDescriptor(
+            table_path=table_path,
+            embedder=embedder,
+            batch_size=2,
+        )
+
+        estimate = desc.estimate_computation_time(DummyDataset(dataset_len=4))
+
+        assert estimate is not None
+        try:
+            table = pxt.get_table(table_path, if_not_exists="ignore")
+        except Error:
+            table = None
+        assert table is None
+
+    def test_returns_estimate_with_vectorizer(self, embedder, vectorizer):
+        desc = GoldDescriptor(
+            table_path="unit_test.describe_estimate_with_vectorizer",
+            embedder=embedder,
+            vectorizer=vectorizer,
+            batch_size=2,
+        )
+
+        estimate = desc.estimate_computation_time(DummyDataset(dataset_len=4))
+
+        assert estimate is not None
+        assert estimate > 0

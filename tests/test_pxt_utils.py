@@ -5,6 +5,7 @@ import torch
 import numpy as np
 
 import pixeltable as pxt
+from pixeltable.type_system import ArrayType
 
 from goldener.pxt_utils import (
     create_pxt_table_from_sample,
@@ -12,16 +13,19 @@ from goldener.pxt_utils import (
     get_expr_from_column_name,
     create_pxt_dirs_for_path,
     set_value_to_idx_rows,
-    pxt_torch_dataset_collate_fn,
     get_distinct_value_and_count_in_column,
     get_column_distinct_ratios,
     get_array_column_shapes_from_table,
     get_sample_row_from_idx,
+    sample_indices_for_vectors,
     get_valid_table,
     make_batch_ready_for_table,
     get_pxt_table_primary_keys,
     check_pxt_table_has_primary_key,
     get_max_value_in_column,
+    count_computed_elements,
+    get_chunk_view,
+    validate_vector_column,
 )
 
 
@@ -36,6 +40,26 @@ def test_table():
     yield table
 
     pxt.drop_dir("test_pxt_utils", force=True)
+
+
+def test_sample_idx_for_vectors_preserves_requested_order():
+    pxt.create_dir("test_pxt_utils_idx", if_exists="ignore")
+    table = pxt.create_table(
+        "test_pxt_utils_idx.vectors",
+        source=[
+            {"idx": 4, "idx_vector": 10},
+            {"idx": 7, "idx_vector": 3},
+            {"idx": 4, "idx_vector": 11},
+        ],
+        if_exists="replace_force",
+    )
+    try:
+        ids = sample_indices_for_vectors(table, [11, 10, 3])
+        assert torch.equal(ids, torch.tensor([4, 4, 7]))
+        with pytest.raises(ValueError, match="missing sample idx"):
+            sample_indices_for_vectors(table, [11, 99])
+    finally:
+        pxt.drop_dir("test_pxt_utils_idx", force=True)
 
 
 class TestCreatePxtTableFromSample:
@@ -120,11 +144,18 @@ class TestGoldPxtTorchDataset:
                 "Data should be reshaped correctly"
             )
 
+        assert len(dataset) == row_count
         assert row_count == test_table.count()
 
     def test_dataset_with_query(self, test_table):
         shapes = get_array_column_shapes_from_table(test_table)
 
+        test_table.insert(
+            [
+                {"data": np.zeros((3, 8, 8), dtype=np.float32), "idx": 1},
+                {"data": np.zeros((3, 8, 8), dtype=np.float32), "idx": 2},
+            ]
+        )
         dataset = GoldPxtTorchDataset(test_table.where(test_table.idx == 0))
 
         row_count = 0
@@ -135,7 +166,9 @@ class TestGoldPxtTorchDataset:
                 "Data should be reshaped correctly"
             )
 
-        assert row_count == test_table.count()
+        assert len(dataset) == row_count
+        assert row_count == 1
+        assert test_table.count() == 3
 
 
 class TestGetExprFromColumnName:
@@ -147,6 +180,55 @@ class TestGetExprFromColumnName:
     def test_invalid_column_name(self, test_table):
         with pytest.raises(ValueError, match="Column 'invalid_column' does not exist"):
             get_expr_from_column_name(test_table, "invalid_column")
+
+
+class TestValidateVectorColumn:
+    @pytest.mark.parametrize(
+        "column_type, valid",
+        [
+            pytest.param(
+                ArrayType(shape=(1,), dtype=np.dtype(np.float32), nullable=True),
+                True,
+                id="single-feature",
+            ),
+            pytest.param(
+                ArrayType(shape=(None,), dtype=np.dtype(np.float32), nullable=True),
+                True,
+                id="unspecified-width",
+            ),
+            pytest.param(pxt.Float, False, id="scalar-column"),
+            pytest.param(pxt.Array, False, id="unspecified-rank"),
+            pytest.param(
+                ArrayType(shape=(), dtype=np.dtype(np.float32), nullable=True),
+                False,
+                id="scalar-array",
+            ),
+            pytest.param(
+                ArrayType(shape=(2, 3), dtype=np.dtype(np.float32), nullable=True),
+                False,
+                id="matrix-array",
+            ),
+            pytest.param(
+                ArrayType(shape=(0,), dtype=np.dtype(np.float32), nullable=True),
+                False,
+                id="zero-width",
+            ),
+        ],
+    )
+    def test_column_shape(self, test_table, column_type, valid):
+        test_table.add_column(features=column_type)
+
+        if valid:
+            validate_vector_column(test_table, "features")
+        else:
+            with pytest.raises(
+                ValueError, match="vector column has an incompatible shape"
+            ):
+                validate_vector_column(test_table, "features")
+
+    def test_missing_column(self, test_table):
+        with pytest.raises(KeyError, match="missing_vector"):
+            validate_vector_column(test_table, "missing_vector")
 
 
 class TestCreatePxtDirsForPath:
@@ -198,30 +280,6 @@ class TestSetValueToIdxRows:
         assert result_a[0]["idx"] == 1
 
         pxt.drop_dir("test_set_value", force=True)
-
-
-class TestPxtTorchDatasetCollateFn:
-    def test_collate_numpy_arrays(self):
-        batch = [
-            {"image": np.array([1, 2, 3]), "label": 0, "text": "hello"},
-            {"image": np.array([4, 5, 6]), "label": 1, "text": "world"},
-        ]
-
-        result = pxt_torch_dataset_collate_fn(batch)
-
-        assert "image" in result
-        assert "label" in result
-        assert isinstance(result["image"], torch.Tensor)
-        assert isinstance(result["label"], torch.Tensor)
-        assert isinstance(result["text"], list)
-        assert result["text"] == ["hello", "world"]
-        assert result["image"].shape == (2, 3)
-        assert torch.equal(result["label"], torch.tensor([0, 1], dtype=torch.int64))
-
-    def test_collate_empty_batch(self):
-        batch = []
-        result = pxt_torch_dataset_collate_fn(batch)
-        assert result == {}
 
 
 class TestGetDistinctValueAndCountInColumn:
@@ -478,3 +536,57 @@ class TestGetMaxValueInColumn:
             get_max_value_in_column(table, col_expr)
 
         pxt.drop_dir("test_max_value", force=True)
+
+
+class TestCountComputedElements:
+    def setup_method(self):
+        pxt.drop_dir("unit_test", force=True)
+        pxt.create_dir("unit_test", if_exists="ignore")
+
+    def teardown_method(self):
+        pxt.drop_dir("unit_test", force=True)
+
+    def test_counts_distinct_samples_with_a_value(self):
+        table = pxt.create_table(
+            "unit_test.table",
+            source=[
+                {"idx": 0, "value": 1.0},
+                {"idx": 1, "value": None},
+                {"idx": 2, "value": 2.0},
+                {"idx": 2, "value": 3.0},
+            ],
+        )
+
+        assert count_computed_elements(table, table.value, table.idx) == 2
+
+
+class TestGetChunkView:
+    def test_get_chunk_view_creates_view_if_not_exists(self, test_table):
+        view = get_chunk_view(test_table)
+
+        assert view is not None
+        assert "chunk" in view.columns()
+
+    def test_get_chunk_view_reuses_saved_values(self, test_table):
+        view = get_chunk_view(test_table)
+        view.update({"chunk": 7})
+
+        reused = get_chunk_view(test_table)
+
+        assert [row["chunk"] for row in reused.select(reused.chunk).collect()] == [7]
+        assert "chunk" not in test_table.columns()
+
+    @pytest.mark.parametrize(
+        "additional_columns", [{}, {"chunk": pxt.Int, "extra": pxt.Int}]
+    )
+    def test_get_chunk_view_rejects_incompatible_existing_view(
+        self, test_table, additional_columns
+    ):
+        pxt.create_view(
+            "test_pxt_utils.test_table_chunks",
+            test_table,
+            additional_columns=additional_columns,
+        )
+
+        with pytest.raises(ValueError, match="has unexpected columns"):
+            get_chunk_view(test_table)

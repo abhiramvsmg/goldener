@@ -1,3 +1,13 @@
+"""Splitting of a dataset in multiple sets.
+
+The `GoldSplitter` splits a dataset into multiple sets (e.g. train, validation and test) defined by `GoldSet`
+configurations. Instead of a random split, every set but the last one is filled by selecting a representative
+subset of the samples (`goldener.select`), so that the sets reproduce the variability of the task. The last set
+gathers all the remaining samples. The splitter chains the
+whole pipeline: description (`goldener.describe`), vectorization (`goldener.vectorize`), optional clustering
+(`goldener.clusterize`) and selection.
+"""
+
 from collections import defaultdict
 from dataclasses import dataclass
 from logging import getLogger
@@ -10,13 +20,14 @@ from torch.utils.data import Dataset, DataLoader
 
 from goldener.clusterize import GoldClusterizer
 from goldener.describe import GoldDescriptor
+from goldener.do import GoldDoer
 from goldener.pxt_utils import (
     get_expr_from_column_name,
     set_value_to_idx_rows,
     GoldPxtTorchDataset,
-    pxt_torch_dataset_collate_fn,
 )
 from goldener.select import GoldSelector
+from goldener.torch_utils import collate_keeping_sequences_as_sequences
 from goldener.utils import (
     check_sampling_size,
     check_all_same_type,
@@ -34,21 +45,26 @@ class GoldSet:
     """Configuration for a gold set used for splitting.
 
     Attributes:
-        name: Name of the gold set (None if the set is for not selected data).
+        name: Non-null name of the gold set.
         size: Size (ratio or actual number) of samples to assign to this set (between 0 and 1). If a ratio, this value
         cannot be one of 0 or 1 (goal is to select a subset of the full dataset). If a number, it must be strictly
         positive and less than the total number of samples in the dataset.
     """
 
-    name: str | None
+    name: str
     size: float | int
 
     def __post_init__(self) -> None:
         """Validate the GoldSet configuration after initialization.
 
         Raises:
+            TypeError: If `name` is not a non-null string.
             ValueError: If ratio is not between 0 and 1 (exclusive).
         """
+        if not isinstance(self.name, str):
+            raise TypeError(
+                f"name must be a non-null string, got {type(self.name).__name__}."
+            )
         if isinstance(self.size, float) and not (0 < self.size < 1):
             raise ValueError("Size as float must be between 0 and 1.")
         elif isinstance(self.size, int) and self.size <= 0:
@@ -79,7 +95,7 @@ def check_sets_validity(
         raise ValueError(f"Set names must be unique, got {set_names}")
 
 
-class GoldSplitter:
+class GoldSplitter(GoldDoer):
     """Split a dataset into multiple sets based on embeddings.
 
     The GoldSplitter leverages a GoldDescriptor to compute embeddings from the dataset,
@@ -190,9 +206,10 @@ class GoldSplitter:
                 )
 
             clusterizer.include_vectorized_in_table = True
+            selector.include_vectorized_in_table = True
             logger.info(
-                "Clusterizer's include_vectorized_in_table is set to True to keep the "
-                "vectorized embeddings in the table for the selection step. "
+                "Clusterizer's and selector's include_vectorized_in_table are set to True "
+                "to keep the vectorized embeddings in their tables for the selection step. "
                 "This is necessary to perform cluster-wise selection. "
             )
 
@@ -203,10 +220,12 @@ class GoldSplitter:
         self.n_clusters = n_clusters
         self.selector = selector
         self.in_described_table = in_described_table
-        self.drop_table = drop_table
-        self._max_batches = max_batches
-        self.allow_existing = allow_existing
-        self.max_batches = max_batches
+        # The shared settings' setters need the components assigned above.
+        super().__init__(
+            allow_existing=allow_existing,
+            drop_table=drop_table,
+            max_batches=max_batches,
+        )
 
     @property
     def max_batches(self) -> int | None:
@@ -276,13 +295,13 @@ class GoldSplitter:
         self._sets = sets
 
     @property
-    def clustering_enable(self):
+    def clustering_enable(self) -> bool:
         return self.clusterizer is not None and self.n_clusters > 1
 
     @staticmethod
     def get_split_indices(
         split_data: Table | Dataset,
-        selection_key: str,
+        selection_key: str = "selected",
         idx_key: str = "idx",
         batch_size: int = 1024,
         num_workers: int = 0,
@@ -298,6 +317,7 @@ class GoldSplitter:
             num_workers: Number of workers to use when processing the input as dataset.
             collate_fn: Collate function to use when processing the input as dataset. It should
                 return a dictionary with at least the keys specified by `idx_key` and `selection_key`.
+                If None, `collate_keeping_sequences_as_sequences` is used.
 
         Returns:
             A dictionary mapping each set name to a set of sample indices.
@@ -310,7 +330,11 @@ class GoldSplitter:
                 split_data,
                 batch_size=batch_size,
                 num_workers=num_workers,
-                collate_fn=collate_fn,
+                collate_fn=(
+                    collate_fn
+                    if collate_fn is not None
+                    else collate_keeping_sequences_as_sequences
+                ),
             )
 
             for batch in dataloader:
@@ -360,7 +384,7 @@ class GoldSplitter:
         Args:
             to_split: Dataset or Table to be split. If a Dataset is provided, each item should be a
             dictionary with at least the key specified by descriptor `data_key` after applying the collate_fn.
-            If the collate_fn is None, the dataset is expected to directly provide such batches. If a Table is provided,
+            If a Table is provided,
             it should contain both 'idx' and `data_key` column for the descriptor.
 
         Returns:
@@ -395,7 +419,7 @@ class GoldSplitter:
         Args:
             to_split: Dataset or Table to be split. If a Dataset is provided, each item should be a
             dictionary with at least the key specified by descriptor `data_key` after applying the collate_fn.
-            If the collate_fn is None, the dataset is expected to directly provide such batches. If a Table is provided,
+            If a Table is provided,
             it should contain both 'idx' and `data_key` column for the descriptor.
 
         Returns:
@@ -431,10 +455,22 @@ class GoldSplitter:
             check_sets_validity(self._sets, total=sample_count, force_max=True)
 
         # select data for all sets
+        remaining_count = sample_count
         for idx_set, gold_set in enumerate(self._sets):
-            set_count = get_sampling_count_from_size(
-                sampling_size=gold_set.size, total_size=sample_count
-            )
+            if idx_set == len(self._sets) - 1:
+                set_count = remaining_count
+            else:
+                set_count = get_sampling_count_from_size(
+                    sampling_size=gold_set.size, total_size=sample_count
+                )
+                remaining_count -= set_count
+
+            if set_count <= 0:
+                raise ValueError(
+                    f"Not enough data to split among {len(self._sets)} sets. "
+                    f"Last set '{gold_set.name}' has no remaining samples to select from."
+                )
+
             already_selected_count = self.selector.get_selection_count(
                 selection_table,
                 selection_key=self.selector.selection_key,
@@ -485,7 +521,8 @@ class GoldSplitter:
                 )
                 if not_yet_selected_count == 0 and already_in_set_count == 0:
                     raise ValueError(
-                        f"Not enough data to split among {len(self._sets)} sets."
+                        f"Not enough data to split among {len(self._sets)} sets. "
+                        f"Last set '{gold_set.name}' has no remaining samples to select from."
                     )
 
                 if (already_in_set_count + not_yet_selected_count) != set_count:
@@ -546,16 +583,17 @@ class GoldSplitter:
         gold_set: GoldSet,
     ) -> Table:
         assert self.clusterizer is not None
-        # the table for each cluster are processed sequentially, and sent as GoldPxtTorchDataset
-        # to the selector, so the collate_fn of the selector is temporarily updated to `pxt_torch_dataset_collate_fn,
-        # and reset to the original collate_fn after the cluster-wise selection is done
+        # Cluster tables are processed sequentially as GoldPxtTorchDataset instances.
+        # The selector temporarily uses `collate_keeping_sequences_as_sequences`, then
+        # restores its original collate function after cluster-wise selection.
         selection_collate_fn = self.selector.collate_fn
         logger.info(
             "Clusterized selection is enabled. Temporarily setting selector's collate_fn "
-            "to pxt_torch_dataset_collate_fn to process cluster-wise selection. "
+            "to collate_keeping_sequences_as_sequences to process cluster-wise "
+            "selection. "
             "It will be reset to the original collate_fn after the cluster-wise selection is done."
         )
-        self.selector.collate_fn = pxt_torch_dataset_collate_fn
+        self.selector.collate_fn = collate_keeping_sequences_as_sequences
 
         try:
             # validate the clustering has been run
@@ -756,7 +794,10 @@ class GoldSplitter:
                 *([self.descriptor.table_path] if self.descriptor is not None else []),
                 *([self.vectorizer.table_path] if self.vectorizer is not None else []),
                 *(
-                    [self.clusterizer.table_path]
+                    [
+                        f"{self.clusterizer.table_path}_chunks",
+                        self.clusterizer.table_path,
+                    ]
                     if self.clusterizer is not None
                     else []
                 ),

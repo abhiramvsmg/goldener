@@ -1,31 +1,36 @@
-import torch
-import pytest
+from collections import defaultdict
+from types import SimpleNamespace
+
 import pixeltable as pxt
+import pytest
+import torch
+
+from goldener import GoldVectorizer
+from goldener.torch_utils import collate_keeping_sequences_as_sequences
 from goldener.vectorize import (
-    TensorVectorizer,
     Filter2DWithCount,
     FilterLocation,
-    GoldVectorizer,
+    GoldTensorVectorizationTool,
     Vectorized,
     unwrap_vectors_in_batch,
     vectorize_and_unwrap_in_batch,
 )
 
 
-class TestTensorVectorizer:
+class TestGoldTensorVectorizationTool:
     def make_tensor(self, shape=(2, 5, 2)):
         return torch.randint(0, 100, shape)
 
     def test_vectorize_no_y(self):
         x = self.make_tensor()
-        v = TensorVectorizer()
+        v = GoldTensorVectorizationTool()
         vec = v.vectorize(x)
         assert vec.vectors.shape == (4, 5)
         assert torch.equal(vec.batch_indices, torch.tensor([0, 0, 1, 1]))
 
     def test_vectorize_with_different_channel_pos(self):
         x = self.make_tensor((2, 2, 5))
-        v = TensorVectorizer(channel_pos=2)
+        v = GoldTensorVectorizationTool(channel_pos=2)
         vec = v.vectorize(x)
         assert vec.vectors.shape == (4, 5)
         assert torch.equal(vec.batch_indices, torch.tensor([0, 0, 1, 1]))
@@ -34,7 +39,7 @@ class TestTensorVectorizer:
         x = self.make_tensor()
         y = torch.ones(2, 1, 2)
         y[0, 0, 0] = 0
-        v = TensorVectorizer()
+        v = GoldTensorVectorizationTool()
         vec = v.vectorize(x, y)
         assert vec.vectors.shape == (3, 5)
         assert torch.equal(vec.batch_indices, torch.tensor([0, 1, 1]))
@@ -42,7 +47,7 @@ class TestTensorVectorizer:
     def test_vectorize_with_y_and_full_zero(self):
         x = self.make_tensor((2, 2, 5))
         y = torch.zeros(2, 2)
-        v = TensorVectorizer(channel_pos=2)
+        v = GoldTensorVectorizationTool(channel_pos=2)
         vec = v.vectorize(x, y)
         assert vec.vectors.shape == (4, 5)
 
@@ -51,7 +56,7 @@ class TestTensorVectorizer:
         keep = Filter2DWithCount(
             filter_count=1, filter_location=FilterLocation.START, keep=True
         )
-        v = TensorVectorizer(keep=keep)
+        v = GoldTensorVectorizationTool(keep=keep)
         vec = v.vectorize(x)
         assert vec.vectors.shape == (2, 5)
         assert torch.equal(vec.batch_indices, torch.tensor([0, 1]))
@@ -61,7 +66,7 @@ class TestTensorVectorizer:
         remove = Filter2DWithCount(
             filter_count=1, filter_location=FilterLocation.END, keep=False
         )
-        v = TensorVectorizer(remove=remove)
+        v = GoldTensorVectorizationTool(remove=remove)
         vec = v.vectorize(x)
         assert vec.vectors.shape == (2, 5)
         assert torch.equal(vec.batch_indices, torch.tensor([0, 1]))
@@ -74,14 +79,14 @@ class TestTensorVectorizer:
         remove = Filter2DWithCount(
             filter_count=1, filter_location=FilterLocation.END, keep=False
         )
-        v = TensorVectorizer(keep=keep, remove=remove)
+        v = GoldTensorVectorizationTool(keep=keep, remove=remove)
         vec = v.vectorize(x)
         assert vec.vectors.shape == (2, 5)
         assert torch.equal(vec.batch_indices, torch.tensor([0, 1]))
 
     def test_vectorize_with_random(self):
         x = self.make_tensor()
-        v = TensorVectorizer(
+        v = GoldTensorVectorizationTool(
             random=Filter2DWithCount(
                 filter_count=1, filter_location=FilterLocation.RANDOM, keep=True
             )
@@ -89,6 +94,75 @@ class TestTensorVectorizer:
         vec = v.vectorize(x)
         assert vec.vectors.shape == (2, 5)
         assert torch.equal(vec.batch_indices, torch.tensor([0, 1]))
+
+    def test_vectorize_with_input_selection_tool(self):
+        class FirstAndLastSelectionTool:
+            def __init__(self):
+                self.seen = None
+
+            def select(self, x, k, anchors=None):
+                self.seen = x.clone()
+                assert k == 2
+                assert anchors is None
+                return [0, len(x) - 1]
+
+        x = torch.arange(15).reshape(1, 3, 5)
+        selection_tool = FirstAndLastSelectionTool()
+        v = GoldTensorVectorizationTool(
+            in_selection_tool=selection_tool,
+            in_selection_size=2,
+        )
+
+        vec = v.vectorize(x)
+
+        assert selection_tool.seen.shape == (5, 3)
+        assert torch.equal(vec.vectors, selection_tool.seen[[0, 4]])
+        assert torch.equal(vec.batch_indices, torch.tensor([0, 0]))
+
+    def test_input_selection_runs_after_random_filter(self):
+        class RecordingSelectionTool:
+            def __init__(self):
+                self.input_count = None
+
+            def select(self, x, k, anchors=None):
+                self.input_count = len(x)
+                return list(range(k))
+
+        selection_tool = RecordingSelectionTool()
+        v = GoldTensorVectorizationTool(
+            random=Filter2DWithCount(
+                filter_count=3,
+                filter_location=FilterLocation.RANDOM,
+                keep=True,
+                generator=torch.Generator().manual_seed(7),
+            ),
+            in_selection_tool=selection_tool,
+            in_selection_size=2,
+        )
+
+        vec = v.vectorize(torch.arange(18).reshape(1, 3, 6))
+
+        assert selection_tool.input_count == 3
+        assert vec.vectors.shape == (2, 3)
+
+    @pytest.mark.parametrize("size", [0, -1, 0.0, -0.5, 1.5])
+    def test_input_selection_size_validation(self, size):
+        with pytest.raises(ValueError, match="in_selection_size"):
+            GoldTensorVectorizationTool(in_selection_size=size)
+
+    def test_input_selection_accepts_fractional_size(self):
+        class RecordingSelectionTool:
+            def select(self, x, k, anchors=None):
+                assert k == 2
+                return list(range(k))
+
+        vectorizer = GoldTensorVectorizationTool(
+            in_selection_tool=RecordingSelectionTool(), in_selection_size=0.5
+        )
+
+        vec = vectorizer.vectorize(torch.arange(12).reshape(1, 3, 4))
+
+        assert vec.vectors.shape == (2, 3)
 
     def test_vectorize_with_transform_y(self):
         x = self.make_tensor()
@@ -101,7 +175,7 @@ class TestTensorVectorizer:
             # Only keep rows where y > 5
             return (y > 5).to(torch.int64)
 
-        v = TensorVectorizer(transform_y=transform_y)
+        v = GoldTensorVectorizationTool(transform_y=transform_y)
         vec = v.vectorize(x, y)
         assert vec.vectors.shape == (2, 5)
         assert torch.equal(vec.batch_indices, torch.tensor([0, 1]))
@@ -109,13 +183,13 @@ class TestTensorVectorizer:
     def test_vectorize_shape_mismatch(self):
         x = self.make_tensor()
         y = torch.ones(2, 1, 3)
-        v = TensorVectorizer()
+        v = GoldTensorVectorizationTool()
         with pytest.raises(ValueError):
             v.vectorize(x, y)
 
     def test_vectorize_2d_input(self):
         x = self.make_tensor((4, 5))
-        v = TensorVectorizer()
+        v = GoldTensorVectorizationTool()
         with pytest.raises(ValueError):
             v.vectorize(x)
 
@@ -127,7 +201,7 @@ class TestTensorVectorizer:
             keep=True,
         )
         with pytest.raises(ValueError, match="keep"):
-            TensorVectorizer(keep=keep)
+            GoldTensorVectorizationTool(keep=keep)
 
     def test_vectorizer_invalid_keep_type_not_keeping(self):
         # keep filter must have keep=True
@@ -137,7 +211,7 @@ class TestTensorVectorizer:
             keep=False,
         )
         with pytest.raises(ValueError, match="keep"):
-            TensorVectorizer(keep=keep)
+            GoldTensorVectorizationTool(keep=keep)
 
     def test_vectorizer_invalid_remove_type_random(self):
         # remove filter cannot be random
@@ -147,7 +221,7 @@ class TestTensorVectorizer:
             keep=False,
         )
         with pytest.raises(ValueError, match="remove"):
-            TensorVectorizer(remove=remove)
+            GoldTensorVectorizationTool(remove=remove)
 
     def test_vectorizer_invalid_remove_type_not_removing(self):
         # remove filter must have keep=False
@@ -157,7 +231,7 @@ class TestTensorVectorizer:
             keep=True,
         )
         with pytest.raises(ValueError, match="remove"):
-            TensorVectorizer(remove=remove)
+            GoldTensorVectorizationTool(remove=remove)
 
     def test_vectorizer_invalid_random_type_not_random(self):
         # random filter must be random
@@ -167,7 +241,7 @@ class TestTensorVectorizer:
             keep=True,
         )
         with pytest.raises(ValueError, match="random"):
-            TensorVectorizer(random=rand)
+            GoldTensorVectorizationTool(random=rand)
 
     def test_vectorizer_invalid_random_type_not_keeping(self):
         # random filter must have keep=True so it selects indices to keep
@@ -177,7 +251,7 @@ class TestTensorVectorizer:
             keep=False,
         )
         with pytest.raises(ValueError, match="random"):
-            TensorVectorizer(random=rand)
+            GoldTensorVectorizationTool(random=rand)
 
     def test_vectorizer_valid_filters_combination(self):
         # Sanity check: valid combination should construct without errors
@@ -196,7 +270,7 @@ class TestTensorVectorizer:
             filter_location=FilterLocation.RANDOM,
             keep=True,
         )
-        v = TensorVectorizer(keep=keep, remove=remove, random=rand)
+        v = GoldTensorVectorizationTool(keep=keep, remove=remove, random=rand)
         x = self.make_tensor()
         _ = v.vectorize(x)
 
@@ -216,7 +290,7 @@ class TestTensorVectorizer:
 
         from goldener.embed import EmbeddingFusionStrategy
 
-        v = TensorVectorizer(fusion_strategy=EmbeddingFusionStrategy.AVERAGE)
+        v = GoldTensorVectorizationTool(fusion_strategy=EmbeddingFusionStrategy.AVERAGE)
         vec = v.vectorize(x)
 
         assert vec.vectors.shape[0] == 2
@@ -241,6 +315,8 @@ class TestFilter2DWithCount:
         f = Filter2DWithCount(
             filter_count=2, filter_location=FilterLocation.START, keep=True
         )
+        assert f.generator_state is None
+        f.update_generator_state(torch.zeros(4, dtype=torch.uint8))
         out = f.filter(x)
         assert out.shape[0] == 2
         assert torch.equal(out, x[:2])
@@ -330,6 +406,46 @@ class TestFilter2DWithCount:
             for row in tensor:
                 assert any(torch.equal(row, r) for r in x)
 
+    @pytest.mark.parametrize("filter_location", list(FilterLocation))
+    def test_generator_state_none_when_filter_has_no_generator(self, filter_location):
+        f = Filter2DWithCount(
+            filter_count=2, filter_location=filter_location, keep=True
+        )
+        assert f.generator_state is None
+
+    def test_generator_state_roundtrip_restores_selection(self):
+        x = self.make_tensor()
+        f = Filter2DWithCount(
+            filter_count=2,
+            filter_location=FilterLocation.RANDOM,
+            keep=True,
+            generator=torch.Generator().manual_seed(7),
+        )
+        state = f.generator_state
+        assert state is not None
+        first = f.filter(x)
+        assert f.generator_state is not None
+        assert not torch.equal(f.generator_state, state)
+        f.update_generator_state(state)
+        assert torch.equal(f.filter(x), first)
+
+    def test_update_generator_state_installs_generator_when_missing(self):
+        x = self.make_tensor()
+        state = torch.Generator().manual_seed(99).get_state()
+        f = Filter2DWithCount(
+            filter_count=2,
+            filter_location=FilterLocation.RANDOM,
+            keep=True,
+        )
+        f.update_generator_state(state)
+        seeded = Filter2DWithCount(
+            filter_count=2,
+            filter_location=FilterLocation.RANDOM,
+            keep=True,
+            generator=torch.Generator().manual_seed(99),
+        )
+        assert torch.equal(f.filter(x), seeded.filter(x))
+
     def test_invalid_filter_count(self):
         with pytest.raises(ValueError):
             Filter2DWithCount(filter_count=0)
@@ -383,17 +499,135 @@ class DummyDataset:
 
 
 class TestGoldVectorizer:
-    def test_vectorize_in_table_from_dataset(self):
+    def setup_method(self):
+        pxt.drop_dir("unit_test", force=True)
+        pxt.create_dir("unit_test", if_exists="ignore")
+
+    def teardown_method(self):
         pxt.drop_dir("unit_test", force=True)
 
-        pxt.create_dir("unit_test", if_exists="ignore")
+    def test_distribute_cannot_be_enabled(self):
+        error = "Distributed processing is not implemented for GoldVectorizer"
+        with pytest.raises(NotImplementedError, match=error):
+            GoldVectorizer(
+                table_path="unit_test.test_distribute",
+                vectorizer=GoldTensorVectorizationTool(),
+                distribute=True,
+            )
+
+        vectorizer = GoldVectorizer(
+            table_path="unit_test.test_distribute",
+            vectorizer=GoldTensorVectorizationTool(),
+        )
+        assert vectorizer.distribute is False
+
+        with pytest.raises(NotImplementedError, match=error):
+            vectorizer.distribute = True
+        assert vectorizer.distribute is False
+
+    @pytest.mark.parametrize(
+        "kwargs, match",
+        [
+            pytest.param(
+                {"vectorized_key": "idx_vector"},
+                r"vectorized_key='idx_vector' collides with the identity column",
+                id="key_is_identity",
+            ),
+            pytest.param(
+                {"vectorized_key": "embeddings"},
+                r"share the same column name: 'embeddings'",
+                id="duplicate_keys",
+            ),
+            pytest.param(
+                {"to_keep_schema": {"idx_vector": pxt.Int}},
+                r"cannot redefine the identity columns \['idx_vector'\]",
+                id="kept_identity",
+            ),
+        ],
+    )
+    def test_rejects_column_name_collisions(self, kwargs, match):
+        with pytest.raises(ValueError, match=match):
+            GoldVectorizer(
+                table_path="unit_test.test_collisions",
+                vectorizer=GoldTensorVectorizationTool(),
+                **kwargs,
+            )
+
+    def test_estimation_time_batch_count_must_be_positive(self):
+        with pytest.raises(
+            ValueError, match="estimation_time_batch_count must be a positive integer"
+        ):
+            GoldVectorizer(
+                table_path="unit_test.test_estimation_time_batch_count",
+                vectorizer=GoldTensorVectorizationTool(),
+                estimation_time_batch_count=0,
+            )
+
+    def test_collate_fn_defaults_to_collate_keeping_sequences_as_sequences(self):
+        gv = GoldVectorizer(
+            table_path="unit_test.vectorize_default_collate",
+            vectorizer=GoldTensorVectorizationTool(),
+        )
+        assert gv.collate_fn is collate_keeping_sequences_as_sequences
+
+        def custom_collate_fn(batch):
+            return batch
+
+        gv = GoldVectorizer(
+            table_path="unit_test.vectorize_default_collate",
+            vectorizer=GoldTensorVectorizationTool(),
+            collate_fn=custom_collate_fn,
+        )
+        assert gv.collate_fn is custom_collate_fn
+
+    def test_vectorize_in_table_with_plain_multilabel_and_default_collate(self):
+        """Regression test for #202 (GoldVectorizer flavor).
+
+        When collate_fn is left at its default (None), PyTorch's own
+        default_collate transposes list-valued batch fields (like a
+        multi-label list) across the batch dimension instead of keeping
+        one list per sample. Each sample then silently loses all but one
+        of its labels.
+        """
+
+        class MultiLabelDataset:
+            def __len__(self):
+                return 2
+
+            def __getitem__(self, idx):
+                return {
+                    "embeddings": torch.zeros(4, 3),
+                    "idx": idx,
+                    "label": ["class_1", "class_2"],
+                }
+
+        gv = GoldVectorizer(
+            table_path="unit_test.vectorize_multilabel",
+            vectorizer=GoldTensorVectorizationTool(),
+            data_key="embeddings",
+            label_key="label",
+            to_keep_schema={"label": pxt.String},
+            batch_size=2,
+            allow_existing=False,
+        )
+
+        out_table = gv.vectorize_in_table(MultiLabelDataset())
+
+        labels_by_idx = defaultdict(set)
+        for row in out_table.collect():
+            labels_by_idx[row["idx"]].add(row["label"])
+
+        assert labels_by_idx[0] == {"class_1", "class_2"}
+        assert labels_by_idx[1] == {"class_1", "class_2"}
+
+    def test_vectorize_in_table_from_dataset(self):
         table_path = "unit_test.vectorize_from_dataset"
 
         dataset = DummyDataset(dataset_len=2)
 
         gv = GoldVectorizer(
             table_path=table_path,
-            vectorizer=TensorVectorizer(),
+            vectorizer=GoldTensorVectorizationTool(),
             collate_fn=None,
             data_key="embeddings",
             vectorized_key="vectorized",
@@ -412,11 +646,7 @@ class TestGoldVectorizer:
             assert row["vectorized"].shape == (3,)
             assert row["label"] == "dummy"
 
-        pxt.drop_dir("unit_test", force=True)
-
     def test_vectorize_in_table_from_table(self):
-        pxt.drop_dir("unit_test", force=True)
-
         src_path = "unit_test.src_table_vectorize"
         desc_path = "unit_test.vectorize_from_table"
 
@@ -425,14 +655,13 @@ class TestGoldVectorizer:
             {"idx": 1, "embeddings": torch.zeros(4, 3).numpy(), "label": "dummy"},
         ]
 
-        pxt.create_dir("unit_test", if_exists="ignore")
         src_table = pxt.create_table(
             src_path, source=source_rows, if_exists="replace_force"
         )
 
         gv = GoldVectorizer(
             table_path=desc_path,
-            vectorizer=TensorVectorizer(),
+            vectorizer=GoldTensorVectorizationTool(),
             collate_fn=None,
             data_key="embeddings",
             vectorized_key="vectorized",
@@ -449,11 +678,54 @@ class TestGoldVectorizer:
             assert row["vectorized"].shape == (4,)
             assert row["label"] == "dummy"
 
-        pxt.drop_dir("unit_test", force=True)
+    def test_vectorize_from_dataset_with_restrict_to(self):
+        gv = GoldVectorizer(
+            table_path="unit_test.vectorize_restrict",
+            vectorizer=GoldTensorVectorizationTool(),
+            collate_fn=None,
+            data_key="embeddings",
+            vectorized_key="vectorized",
+            batch_size=1,
+            num_workers=0,
+            allow_existing=False,
+        )
+
+        out_table = gv.vectorize_in_table(
+            DummyDataset(dataset_len=6), restrict_to={1, 4}
+        )
+
+        assert out_table.count() == 128
+        assert {row["idx"] for row in out_table.collect()} == {1, 4}
+        for row in out_table.collect():
+            assert row["vectorized"] is not None
+
+    def test_vectorize_from_table_with_restrict_to(self):
+        src_path = "unit_test.src_vectorize_restrict"
+        gv = GoldVectorizer(
+            table_path="unit_test.vectorize_restrict_from_table",
+            vectorizer=GoldTensorVectorizationTool(),
+            collate_fn=None,
+            data_key="embeddings",
+            vectorized_key="vectorized",
+            batch_size=1,
+            num_workers=0,
+            allow_existing=False,
+        )
+
+        source_rows = [
+            {"idx": idx, "embeddings": torch.zeros(4, 3).numpy(), "label": "dummy"}
+            for idx in range(6)
+        ]
+        src_table = pxt.create_table(
+            src_path, source=source_rows, if_exists="replace_force"
+        )
+
+        out_table = gv.vectorize_in_table(src_table, restrict_to={1, 4})
+
+        assert out_table.count() == 6
+        assert {row["idx"] for row in out_table.collect()} == {1, 4}
 
     def test_vectorize_in_table_with_target(self):
-        pxt.drop_dir("unit_test", force=True)
-
         src_path = "unit_test.src_table_vectorize"
         desc_path = "unit_test.vectorize_from_table"
 
@@ -472,14 +744,13 @@ class TestGoldVectorizer:
             },
         ]
 
-        pxt.create_dir("unit_test", if_exists="ignore")
         src_table = pxt.create_table(
             src_path, source=source_rows, if_exists="replace_force"
         )
 
         gv = GoldVectorizer(
             table_path=desc_path,
-            vectorizer=TensorVectorizer(),
+            vectorizer=GoldTensorVectorizationTool(),
             collate_fn=None,
             data_key="embeddings",
             vectorized_key="vectorized",
@@ -496,11 +767,7 @@ class TestGoldVectorizer:
             assert row["vectorized"].shape == (4,)
             assert row["label"] == "dummy"
 
-        pxt.drop_dir("unit_test", force=True)
-
     def test_vectorize_in_table_with_multitarget(self):
-        pxt.drop_dir("unit_test", force=True)
-
         src_path = "unit_test.src_table_vectorize"
         desc_path = "unit_test.vectorize_from_table"
 
@@ -523,14 +790,13 @@ class TestGoldVectorizer:
             },
         ]
 
-        pxt.create_dir("unit_test", if_exists="ignore")
         src_table = pxt.create_table(
             src_path, source=source_rows, if_exists="replace_force"
         )
 
         gv = GoldVectorizer(
             table_path=desc_path,
-            vectorizer=TensorVectorizer(),
+            vectorizer=GoldTensorVectorizationTool(),
             collate_fn=None,
             data_key="embeddings",
             vectorized_key="vectorized",
@@ -549,11 +815,7 @@ class TestGoldVectorizer:
             assert row["vectorized"].shape == (4,)
             assert row["label"] == "class_0" or row["label"] == "class_1"
 
-        pxt.drop_dir("unit_test", force=True)
-
     def test_vectorize_in_table_with_multitarget_and_merge_multilabels(self):
-        pxt.drop_dir("unit_test", force=True)
-
         src_path = "unit_test.src_table_vectorize"
         desc_path = "unit_test.vectorize_from_table"
 
@@ -576,14 +838,13 @@ class TestGoldVectorizer:
             },
         ]
 
-        pxt.create_dir("unit_test", if_exists="ignore")
         src_table = pxt.create_table(
             src_path, source=source_rows, if_exists="replace_force"
         )
 
         gv = GoldVectorizer(
             table_path=desc_path,
-            vectorizer=TensorVectorizer(),
+            vectorizer=GoldTensorVectorizationTool(),
             collate_fn=None,
             data_key="embeddings",
             vectorized_key="vectorized",
@@ -603,11 +864,7 @@ class TestGoldVectorizer:
             assert row["vectorized"].shape == (4,)
             assert row["label"] == "class_0_class_1"
 
-        pxt.drop_dir("unit_test", force=True)
-
     def test_vectorize_in_table_with_multitarget_and_zero_excluded(self):
-        pxt.drop_dir("unit_test", force=True)
-
         src_path = "unit_test.src_table_vectorize"
         desc_path = "unit_test.vectorize_from_table"
 
@@ -632,14 +889,13 @@ class TestGoldVectorizer:
             },
         ]
 
-        pxt.create_dir("unit_test", if_exists="ignore")
         src_table = pxt.create_table(
             src_path, source=source_rows, if_exists="replace_force"
         )
 
         gv = GoldVectorizer(
             table_path=desc_path,
-            vectorizer=TensorVectorizer(),
+            vectorizer=GoldTensorVectorizationTool(),
             collate_fn=None,
             data_key="embeddings",
             vectorized_key="vectorized",
@@ -658,11 +914,7 @@ class TestGoldVectorizer:
             assert (row["vectorized"] == torch.ones((4,))).all()
             assert row["label"] == "class_1"
 
-        pxt.drop_dir("unit_test", force=True)
-
     def test_vectorize_in_table_with_excluded_labels(self):
-        pxt.drop_dir("unit_test", force=True)
-
         src_path = "unit_test.src_table_vectorize"
         desc_path = "unit_test.vectorize_from_table"
 
@@ -687,14 +939,13 @@ class TestGoldVectorizer:
             },
         ]
 
-        pxt.create_dir("unit_test", if_exists="ignore")
         src_table = pxt.create_table(
             src_path, source=source_rows, if_exists="replace_force"
         )
 
         gv = GoldVectorizer(
             table_path=desc_path,
-            vectorizer=TensorVectorizer(),
+            vectorizer=GoldTensorVectorizationTool(),
             collate_fn=None,
             data_key="embeddings",
             vectorized_key="vectorized",
@@ -713,20 +964,16 @@ class TestGoldVectorizer:
             assert (row["vectorized"] == torch.ones((4,))).all()
             assert row["label"] == "class_1"
 
-        pxt.drop_dir("unit_test", force=True)
-
     def test_vectorize_in_table_without_idx(
         self,
     ):
-        pxt.drop_dir("unit_test", force=True)
-
         def collate_fn(batch):
             data = torch.stack([b["embeddings"] for b in batch], dim=0)
             return {"embeddings": data}
 
         gv = GoldVectorizer(
             table_path="unit_test.vectorize",
-            vectorizer=TensorVectorizer(),
+            vectorizer=GoldTensorVectorizationTool(),
             collate_fn=collate_fn,
             data_key="embeddings",
             vectorized_key="vectorized",
@@ -748,16 +995,12 @@ class TestGoldVectorizer:
         assert idx == {0, 1}
         assert idx_vector == set(range(128))
 
-        pxt.drop_dir("unit_test", force=True)
-
     def test_vectorize_in_table_with_non_dict_item(
         self,
     ):
-        pxt.drop_dir("unit_test", force=True)
-
         gv = GoldVectorizer(
             table_path="unit_test.vectorize",
-            vectorizer=TensorVectorizer(),
+            vectorizer=GoldTensorVectorizationTool(),
             collate_fn=lambda x: [d["embeddings"] for d in x],
             data_key="embeddings",
             vectorized_key="vectorized",
@@ -768,16 +1011,12 @@ class TestGoldVectorizer:
         with pytest.raises(ValueError, match="Sample must be a dictionary"):
             gv.vectorize_in_table(DummyDataset())
 
-        pxt.drop_dir("unit_test", force=True)
-
     def test_vectorize_in_table_with_missing_data_key(
         self,
     ):
-        pxt.drop_dir("unit_test", force=True)
-
         gv = GoldVectorizer(
             table_path="unit_test.vectorize",
-            vectorizer=TensorVectorizer(),
+            vectorizer=GoldTensorVectorizationTool(),
             collate_fn=None,
             data_key="not_present",
             vectorized_key="vectorized",
@@ -788,16 +1027,12 @@ class TestGoldVectorizer:
         with pytest.raises(ValueError, match="Sample is missing expected keys"):
             gv.vectorize_in_table(DummyDataset())
 
-        pxt.drop_dir("unit_test", force=True)
-
     def test_vectorize_in_table_with_max_batches(
         self,
     ):
-        pxt.drop_dir("unit_test", force=True)
-
         gv = GoldVectorizer(
             table_path="unit_test.vectorize",
-            vectorizer=TensorVectorizer(),
+            vectorizer=GoldTensorVectorizationTool(),
             collate_fn=None,
             data_key="embeddings",
             vectorized_key="vectorized",
@@ -814,19 +1049,14 @@ class TestGoldVectorizer:
         for i, row in enumerate(table.collect()):
             assert row["idx_vector"] == i
 
-        pxt.drop_dir("unit_test", force=True)
-
     def test_vectorize_in_dataset(self):
-        pxt.drop_dir("unit_test", force=True)
-
-        pxt.create_dir("unit_test", if_exists="ignore")
         table_path = "unit_test.vectorize_dataset"
 
         dataset = DummyDataset(dataset_len=2)
 
         gv = GoldVectorizer(
             table_path=table_path,
-            vectorizer=TensorVectorizer(),
+            vectorizer=GoldTensorVectorizationTool(),
             collate_fn=None,
             data_key="embeddings",
             vectorized_key="vectorized",
@@ -845,11 +1075,7 @@ class TestGoldVectorizer:
 
         assert count == 128
 
-        pxt.drop_dir("unit_test", force=True)
-
     def test_vectorize_in_dataset_from_table(self):
-        pxt.drop_dir("unit_test", force=True)
-
         src_path = "unit_test.src_table_vectorize"
         desc_path = "unit_test.vectorize_from_table"
 
@@ -857,14 +1083,13 @@ class TestGoldVectorizer:
             {"idx": 0, "embeddings": torch.zeros(3, 8, 8).numpy()},
             {"idx": 1, "embeddings": torch.zeros(3, 8, 8).numpy()},
         ]
-        pxt.create_dir("unit_test", if_exists="ignore")
         src_table = pxt.create_table(
             src_path, source=source_rows, if_exists="replace_force"
         )
 
         gv = GoldVectorizer(
             table_path=desc_path,
-            vectorizer=TensorVectorizer(),
+            vectorizer=GoldTensorVectorizationTool(),
             collate_fn=None,
             data_key="embeddings",
             vectorized_key="vectorized",
@@ -883,16 +1108,12 @@ class TestGoldVectorizer:
 
         assert count == 128
 
-        pxt.drop_dir("unit_test", force=True)
-
     def test_vectorize_in_table_after_restart(
         self,
     ):
-        pxt.drop_dir("unit_test", force=True)
-
         gv = GoldVectorizer(
             table_path="unit_test.vectorize",
-            vectorizer=TensorVectorizer(),
+            vectorizer=GoldTensorVectorizationTool(),
             collate_fn=None,
             data_key="embeddings",
             vectorized_key="vectorized",
@@ -916,16 +1137,12 @@ class TestGoldVectorizer:
             assert row["idx_vector"] == i
             assert row["vectorized"].shape == (3,)
 
-        pxt.drop_dir("unit_test", force=True)
-
     def test_vectorize_in_table_after_restart_with_restart_disallowed(
         self,
     ):
-        pxt.drop_dir("unit_test", force=True)
-
         gv = GoldVectorizer(
             table_path="unit_test.vectorize",
-            vectorizer=TensorVectorizer(),
+            vectorizer=GoldTensorVectorizationTool(),
             collate_fn=None,
             data_key="embeddings",
             vectorized_key="vectorized",
@@ -941,8 +1158,6 @@ class TestGoldVectorizer:
             ValueError, match="already exists and allow_existing is set to False"
         ):
             gv.vectorize_in_table(dataset)
-
-        pxt.drop_dir("unit_test", force=True)
 
 
 @pytest.fixture
@@ -999,8 +1214,8 @@ class TestUnwrapVectorsInBatch:
 
 
 @pytest.fixture
-def vectorizer() -> TensorVectorizer:
-    return TensorVectorizer(channel_pos=2)
+def vectorizer() -> GoldTensorVectorizationTool:
+    return GoldTensorVectorizationTool(channel_pos=2)
 
 
 class TestVectorizeAndUnwrapInBatch:
@@ -1093,3 +1308,134 @@ class TestVectorizeAndUnwrapInBatch:
         )
         vectors = result["vectorized"]
         assert len(vectors) == 2
+
+
+class TestEstimateComputationTime:
+    def setup_method(self):
+        pxt.drop_dir("unit_test", force=True)
+        pxt.create_dir("unit_test", if_exists="ignore")
+
+    def teardown_method(self):
+        pxt.drop_dir("unit_test", force=True)
+
+    def test_returns_none_when_dataset_size_unknown(self):
+        from torch.utils.data import IterableDataset
+
+        class NoLenDataset(IterableDataset):
+            def __init__(self):
+                self.data = [
+                    {"embeddings": torch.zeros(3, 8, 8), "idx": i, "label": "dummy"}
+                    for i in range(4)
+                ]
+
+            def __iter__(self):
+                return iter(self.data)
+
+        gv = GoldVectorizer(
+            table_path="unit_test.vectorize_estimate_nolen",
+            vectorizer=GoldTensorVectorizationTool(),
+            batch_size=2,
+        )
+
+        estimate = gv.estimate_computation_time(NoLenDataset())
+
+        assert estimate is None
+
+    def test_returns_none_when_dataset_is_empty(self):
+        gv = GoldVectorizer(
+            table_path="unit_test.vectorize_estimate_empty",
+            vectorizer=GoldTensorVectorizationTool(),
+            batch_size=2,
+        )
+        dataset = DummyDataset(dataset_len=0)
+
+        estimate = gv.estimate_computation_time(dataset)
+
+        assert estimate is None
+
+    @pytest.mark.parametrize(
+        ("max_batches", "remaining_batches"),
+        [(None, 5), (2, 3)],
+        ids=["no_table_yet", "partly_vectorized"],
+    )
+    def test_returns_estimate_when_dataset_size_known(
+        self, monkeypatch, max_batches, remaining_batches
+    ):
+        gv = GoldVectorizer(
+            table_path="unit_test.vectorize_estimate_already_computed",
+            vectorizer=GoldTensorVectorizationTool(),
+            batch_size=2,
+            max_batches=max_batches,
+        )
+        if max_batches is not None:
+            gv.vectorize_in_dataset(DummyDataset(dataset_len=10))
+
+        ticks = iter([0.0, 1.0])
+        monkeypatch.setattr(
+            "goldener.vectorize.time",
+            SimpleNamespace(perf_counter=lambda: next(ticks)),
+        )
+        estimate = gv.estimate_computation_time(DummyDataset(dataset_len=10))
+
+        assert estimate == pytest.approx(
+            remaining_batches / gv.estimation_time_batch_count
+        )
+
+    def test_estimate_preserves_random_filter_selection(self):
+        def make_tool() -> GoldTensorVectorizationTool:
+            return GoldTensorVectorizationTool(
+                random=Filter2DWithCount(
+                    filter_count=2,
+                    filter_location=FilterLocation.RANDOM,
+                    keep=True,
+                    generator=torch.Generator().manual_seed(123),
+                )
+            )
+
+        x = torch.arange(48, dtype=torch.float32).reshape(2, 3, 8)
+        expected = make_tool().vectorize(x).vectors
+
+        tool = make_tool()
+        assert tool.random is not None
+        state_before = tool.random.generator_state
+        gv = GoldVectorizer(
+            table_path="unit_test.vectorize_estimate_rng",
+            vectorizer=tool,
+            batch_size=2,
+            estimation_time_batch_count=2,
+        )
+
+        estimate = gv.estimate_computation_time(DummyDataset(dataset_len=6))
+
+        assert estimate is not None
+        assert state_before is not None
+        assert torch.equal(tool.random.generator_state, state_before)
+        assert torch.equal(tool.vectorize(x).vectors, expected)
+
+    def test_estimate_restores_random_filter_state_when_iteration_fails(self):
+        random_filter = Filter2DWithCount(
+            filter_count=2,
+            filter_location=FilterLocation.RANDOM,
+            keep=True,
+            generator=torch.Generator().manual_seed(5),
+        )
+        state_before = random_filter.generator_state
+
+        class FailingDataset(DummyDataset):
+            def __getitem__(self, idx: int) -> dict[str, torch.Tensor | int | str]:
+                if idx >= 2:
+                    raise RuntimeError("boom")
+                return super().__getitem__(idx)
+
+        gv = GoldVectorizer(
+            table_path="unit_test.vectorize_estimate_rng_fail",
+            vectorizer=GoldTensorVectorizationTool(random=random_filter),
+            batch_size=2,
+            estimation_time_batch_count=2,
+        )
+
+        with pytest.raises(RuntimeError, match="boom"):
+            gv.estimate_computation_time(FailingDataset(dataset_len=6))
+
+        assert state_before is not None
+        assert torch.equal(random_filter.generator_state, state_before)

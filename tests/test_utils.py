@@ -1,20 +1,146 @@
-import torch
+import numpy as np
 import pytest
+import torch
+
 from goldener.utils import (
+    check_all_same_type,
+    check_sampling_size,
     check_x_and_y_shapes,
-    get_size_and_sampling_count_per_chunk,
-    get_ratio_list_sum,
-    get_ratios_for_counts,
     filter_batch_from_indices,
     get_indices_with_labels,
-    check_sampling_size,
-    check_all_same_type,
-    get_sampling_count_from_size,
-    split_sampling_among_chunks,
-    transform_batch_from_multiple_to_binarized_targets,
+    get_ratio_list_sum,
+    get_ratios_for_counts,
     get_sampling_count_from_ratios,
+    get_sampling_count_from_size,
+    get_size_and_sampling_count_per_chunk,
+    split_sampling_among_chunks,
     transform_batch_from_multilabel_to_independent_labels,
+    transform_batch_from_multiple_to_binarized_targets,
+    validate_batched_tensor,
+    validate_scalar,
 )
+
+
+@pytest.mark.parametrize("value", [0, 1, 5, 10**1000, None])
+@pytest.mark.parametrize("allow_none", [False, True])
+@pytest.mark.parametrize("allow_zero", [False, True])
+def test_validate_scalar_integer_valid_values(value, allow_none, allow_zero):
+    kwargs = {
+        "allow_none": allow_none,
+        "require_nonnegative": True,
+        "allow_zero": allow_zero,
+    }
+    if (value is None and not allow_none) or (value == 0 and not allow_zero):
+        requirement = "nonnegative" if allow_zero else "positive"
+        with pytest.raises(ValueError, match=f"count must be a {requirement} integer"):
+            validate_scalar(value, "count", kind="integer", **kwargs)
+    else:
+        validate_scalar(value, "count", kind="integer", **kwargs)
+
+
+@pytest.mark.parametrize("value", [True, False, -1, 1.0, "1", torch.tensor(1)])
+@pytest.mark.parametrize("allow_none", [False, True])
+@pytest.mark.parametrize("allow_zero", [False, True])
+def test_validate_scalar_integer_rejects_invalid_values(value, allow_none, allow_zero):
+    suffix = " or None" if allow_none else ""
+    requirement = "nonnegative" if allow_zero else "positive"
+    with pytest.raises(
+        ValueError, match=f"count must be a {requirement} integer{suffix}\\."
+    ):
+        validate_scalar(
+            value,
+            "count",
+            kind="integer",
+            allow_none=allow_none,
+            require_nonnegative=True,
+            allow_zero=allow_zero,
+        )
+
+
+@pytest.mark.parametrize("value", [1, 0.5, np.float32(0.5)])
+@pytest.mark.parametrize("allow_zero", [False, True])
+def test_validate_scalar_real_accepts_positive_values(value, allow_zero):
+    validate_scalar(
+        value,
+        "score",
+        kind="real",
+        require_nonnegative=True,
+        allow_zero=allow_zero,
+    )
+
+
+@pytest.mark.parametrize("value", [0, 0.0, -0.0])
+@pytest.mark.parametrize("allow_zero", [False, True])
+def test_validate_scalar_real_zero_boundary(value, allow_zero):
+    if allow_zero:
+        validate_scalar(value, "score", kind="real", require_nonnegative=True)
+    else:
+        with pytest.raises(ValueError, match="score must be finite and positive"):
+            validate_scalar(
+                value, "score", kind="real", require_nonnegative=True, allow_zero=False
+            )
+
+
+@pytest.mark.parametrize(
+    "value",
+    [-1, float("nan"), float("inf"), -float("inf"), True, False, None, "1", 1j],
+)
+@pytest.mark.parametrize("allow_zero", [False, True])
+def test_validate_scalar_real_rejects_invalid_values(value, allow_zero):
+    requirement = "nonnegative" if allow_zero else "positive"
+    with pytest.raises(ValueError, match=f"score must be finite and {requirement}"):
+        validate_scalar(
+            value,
+            "score",
+            kind="real",
+            require_nonnegative=True,
+            allow_zero=allow_zero,
+        )
+
+
+@pytest.mark.parametrize("allow_zero", [False, True])
+def test_validate_scalar_real_none_only_when_allowed(allow_zero):
+    validate_scalar(
+        None,
+        "score",
+        kind="real",
+        allow_none=True,
+        require_nonnegative=True,
+        allow_zero=allow_zero,
+    )
+    requirement = "nonnegative" if allow_zero else "positive"
+    with pytest.raises(ValueError, match=rf"score must be finite and {requirement}\."):
+        validate_scalar(
+            None,
+            "score",
+            kind="real",
+            require_nonnegative=True,
+            allow_zero=allow_zero,
+        )
+    with pytest.raises(
+        ValueError, match=f"score must be finite and {requirement} or None"
+    ):
+        validate_scalar(
+            -1,
+            "score",
+            kind="real",
+            allow_none=True,
+            require_nonnegative=True,
+            allow_zero=allow_zero,
+        )
+
+
+@pytest.mark.parametrize("kind", ["integer", "real"])
+def test_validate_scalar_accepts_signed_values_by_default(kind):
+    validate_scalar(-1, "value", kind=kind)
+    validate_scalar(0, "value", kind=kind)
+
+
+@pytest.mark.parametrize("kind", ["integer", "real"])
+def test_validate_scalar_can_exclude_zero_without_excluding_negatives(kind):
+    validate_scalar(-1, "value", kind=kind, allow_zero=False)
+    with pytest.raises(ValueError, match="nonzero"):
+        validate_scalar(0, "value", kind=kind, allow_zero=False)
 
 
 class TestCheckXAndYShapes:
@@ -180,14 +306,20 @@ class TestGetSamplingCountFromSize:
         )
         assert count == 5
 
-    def test_float_sampling_size(self):
-        sampling_size = 0.5
-        total_size = 10
+    @pytest.mark.parametrize(
+        "sampling_size,total_size,expected_count",
+        [
+            (0.5, 10, 5),
+            (0.8, 11, 8),
+            (0.001, 2, 1),
+        ],
+    )
+    def test_float_sampling_size(self, sampling_size, total_size, expected_count):
         count = get_sampling_count_from_size(
             sampling_size,
             total_size,
         )
-        assert count == 5
+        assert count == expected_count
 
     def test_invalid_integer_sampling_raises(self):
         sampling_size = 0
@@ -806,3 +938,197 @@ class TestTransformBatchFromMultilabelToBinaryLabels:
         assert torch.equal(x_out, expected_x)
         assert sorted(out["label"]) == expected_labels
         assert out["other"] == expected_other
+
+
+def test_validate_batched_tensor_accepts_integer_rows():
+    values = torch.tensor([3, 4], dtype=torch.int64)
+    assert validate_batched_tensor(values, 1, 2, "sample_idx", kind="integer") is values
+    assert (
+        validate_batched_tensor(
+            None, 1, 2, "sample_idx", kind="integer", allow_none=True
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize("name", ["uint16", "uint32", "uint64"])
+def test_validate_batched_tensor_accepts_optional_unsigned_dtypes(name):
+    dtype = getattr(torch, name, None)
+    if dtype is None:
+        pytest.skip(f"torch.{name} is not available")
+    values = torch.tensor([3, 4], dtype=dtype)
+    assert (
+        validate_batched_tensor(
+            values,
+            1,
+            2,
+            "sample_idx",
+            kind="integer",
+            require_nonnegative=True,
+            allow_zero=False,
+        )
+        is values
+    )
+    with pytest.raises(ValueError, match="only positive values"):
+        validate_batched_tensor(
+            torch.zeros_like(values),
+            1,
+            2,
+            "sample_idx",
+            kind="integer",
+            require_nonnegative=True,
+            allow_zero=False,
+        )
+
+
+def test_integer_dtypes_skip_unsigned_widths_missing_from_torch(monkeypatch):
+    import builtins
+    import importlib
+
+    import goldener.utils as utils
+
+    hidden = {"uint16", "uint32", "uint64"}
+    real_hasattr = builtins.hasattr
+
+    def hiding_hasattr(obj, name):
+        if obj is torch and name in hidden:
+            return False
+        return real_hasattr(obj, name)
+
+    monkeypatch.setattr(builtins, "hasattr", hiding_hasattr)
+    importlib.reload(utils)
+    try:
+        for name in hidden:
+            dtype = getattr(torch, name, None)
+            if dtype is not None:
+                assert dtype not in utils._INTEGER_DTYPES
+        assert torch.int8 in utils._INTEGER_DTYPES
+        assert torch.int16 in utils._INTEGER_DTYPES
+        assert torch.int32 in utils._INTEGER_DTYPES
+        assert torch.int64 in utils._INTEGER_DTYPES
+        assert torch.uint8 in utils._INTEGER_DTYPES
+        values = torch.tensor([1, 2], dtype=torch.int32)
+        assert (
+            utils.validate_batched_tensor(values, 1, 2, "sample_idx", kind="integer")
+            is values
+        )
+        with pytest.raises(ValueError, match="integer tensor"):
+            utils.validate_batched_tensor(
+                torch.tensor([True, False]), 1, 2, "sample_idx", kind="integer"
+            )
+    finally:
+        monkeypatch.undo()
+        importlib.reload(utils)
+
+
+@pytest.mark.parametrize(
+    "tensor,dim,batch_size,allow_none,match",
+    [
+        (None, 1, 2, False, "sample_idx is required"),
+        (torch.tensor([1.0, 2.0]), 1, 2, False, "1D integer tensor"),
+        (torch.tensor([True, False]), 1, 2, False, "1D integer tensor"),
+        (torch.tensor([[1, 2]]), 1, 1, False, "1D integer tensor"),
+        (torch.tensor([1, 2, 3]), 1, 2, False, "one entry per row"),
+        (torch.empty(0, dtype=torch.int64), 1, 0, False, "positive length"),
+        (torch.empty((2, 0), dtype=torch.int64), 2, 2, False, "positive length"),
+        ([1, 2], 1, 2, False, "1D integer tensor"),
+    ],
+)
+def test_validate_batched_tensor_rejects_invalid_values(
+    tensor, dim, batch_size, allow_none, match
+):
+    with pytest.raises(ValueError, match=match):
+        validate_batched_tensor(
+            tensor, dim, batch_size, "sample_idx", kind="integer", allow_none=allow_none
+        )
+
+
+@pytest.mark.parametrize(
+    "scores, match",
+    [
+        pytest.param(None, "scores is required", id="missing"),
+        pytest.param(torch.ones(3, 1), "one entry per row", id="row-count"),
+        pytest.param([[0.0], [1.0]], "2D floating tensor", id="list"),
+        pytest.param(torch.ones(2), "2D floating tensor", id="wrong-rank"),
+        pytest.param(torch.empty(0, 2), "positive length", id="empty-rows"),
+        pytest.param(torch.empty(2, 0), "positive length", id="empty-features"),
+        pytest.param(
+            torch.ones(2, 1, dtype=torch.int64), "2D floating tensor", id="integer"
+        ),
+        pytest.param(torch.tensor([[0.0], [float("nan")]]), "finite", id="nan"),
+        pytest.param(
+            torch.tensor([[0.0], [float("inf")]]), "finite", id="positive-infinity"
+        ),
+        pytest.param(
+            torch.tensor([[0.0], [-float("inf")]]), "finite", id="negative-infinity"
+        ),
+    ],
+)
+def test_validate_batched_tensor_floating_rejects_invalid_values(scores, match):
+    with pytest.raises(ValueError, match=match):
+        validate_batched_tensor(scores, 2, 2, "scores", kind="floating")
+
+
+@pytest.mark.parametrize(
+    "values, options, match",
+    [
+        pytest.param([-1.0, 0.0], {}, None, id="default"),
+        pytest.param([0.0, 1.0], {"require_nonnegative": True}, None, id="nonnegative"),
+        pytest.param(
+            [-1.0],
+            {"require_nonnegative": True},
+            "nonnegative",
+            id="negative-with-zero-allowed",
+        ),
+        pytest.param(
+            [1.0, 2.0],
+            {"require_nonnegative": True, "allow_zero": False},
+            None,
+            id="positive",
+        ),
+        pytest.param(
+            [-1.0],
+            {"require_nonnegative": True, "allow_zero": False},
+            "positive",
+            id="negative",
+        ),
+        pytest.param(
+            [0.0],
+            {"require_nonnegative": True, "allow_zero": False},
+            "positive",
+            id="strict",
+        ),
+        pytest.param([-1.0, 1.0], {"allow_zero": False}, None, id="nonzero"),
+        pytest.param([-0.0], {"allow_zero": False}, "nonzero", id="signed-zero"),
+    ],
+)
+@pytest.mark.parametrize(
+    "kind, dtype", [("floating", torch.float32), ("integer", torch.int64)]
+)
+def test_validate_batched_tensor_value_constraints(values, options, match, kind, dtype):
+    scores = torch.tensor(values, dtype=dtype)
+    if match is None:
+        assert (
+            validate_batched_tensor(
+                scores, 1, len(values), "scores", kind=kind, **options
+            )
+            is scores
+        )
+    else:
+        with pytest.raises(ValueError, match=match):
+            validate_batched_tensor(
+                scores, 1, len(values), "scores", kind=kind, **options
+            )
+
+
+@pytest.mark.parametrize(
+    "dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64]
+)
+def test_validate_batched_tensor_accepts_floating_matrices(dtype):
+    validate_batched_tensor(
+        torch.ones(2, 3, dtype=dtype),
+        2,
+        None,
+        "TestTool",
+        kind="floating",
+    )

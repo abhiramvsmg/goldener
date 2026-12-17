@@ -1,17 +1,23 @@
+import sys
+
 import numpy as np
 import pytest
 import torch
 
 import pixeltable as pxt
+from sklearn.model_selection import train_test_split
 from torch.utils.data import Dataset
 
 from goldener.clusterize import GoldClusterizer, GoldRandomClusteringTool
 from goldener.describe import GoldDescriptor
 from goldener.embed import GoldTorchEmbeddingToolConfig, GoldTorchEmbeddingTool
-from goldener.pxt_utils import pxt_torch_dataset_collate_fn
+from goldener.torch_utils import collate_keeping_sequences_as_sequences
 from goldener.split import GoldSplitter, GoldSet, check_sets_validity
-from goldener.vectorize import TensorVectorizer, GoldVectorizer
+from goldener.vectorize import GoldTensorVectorizationTool, GoldVectorizer
 from goldener.select import GoldSelector
+
+COREAX_SKIP_REASON = "GoldSelector's default selection tool needs coreax, which is not installed on Windows"
+requires_coreax = pytest.mark.skipif(sys.platform == "win32", reason=COREAX_SKIP_REASON)
 
 
 class DummyModel(torch.nn.Module):
@@ -59,6 +65,8 @@ def descriptor(embedder):
 
 @pytest.fixture(scope="function")
 def selector():
+    if sys.platform == "win32":
+        pytest.skip(COREAX_SKIP_REASON)
     return GoldSelector(
         table_path="unit_test.selector_split",
         to_keep_schema={"label": pxt.String},
@@ -71,9 +79,9 @@ def selector():
 def vectorizer():
     return GoldVectorizer(
         table_path="unit_test.vectorizer_split",
-        vectorizer=TensorVectorizer(),
+        vectorizer=GoldTensorVectorizationTool(),
         to_keep_schema={"label": pxt.String},
-        collate_fn=pxt_torch_dataset_collate_fn,
+        collate_fn=collate_keeping_sequences_as_sequences,
         batch_size=2,
     )
 
@@ -87,9 +95,30 @@ def basic_splitter(descriptor, vectorizer, selector):
 
 
 class TestGoldSplitter:
-    def test_split_in_table_from_dataset(self, basic_splitter):
+    def setup_method(self):
+        pxt.drop_dir("unit_test", force=True)
+        pxt.create_dir("unit_test", if_exists="ignore")
+
+    def teardown_method(self):
         pxt.drop_dir("unit_test", force=True)
 
+    def test_get_split_indices_from_dataset_with_default_collate_fn(self):
+        splitted = GoldSplitter.get_split_indices(
+            DummyDataset(
+                [
+                    {"idx": 2, "selected": None},
+                    {"idx": 0, "selected": "train"},
+                    {"idx": 1, "selected": "val"},
+                ]
+            ),
+            selection_key="selected",
+            idx_key="idx",
+            batch_size=3,
+        )
+
+        assert splitted == {"train": {0}, "val": {1}}
+
+    def test_split_in_table_from_dataset(self, basic_splitter):
         split_table = basic_splitter.split_in_table(
             to_split=DummyDataset(
                 [
@@ -113,13 +142,8 @@ class TestGoldSplitter:
         pxt.get_table(basic_splitter.vectorizer.table_path)
         pxt.get_table(basic_splitter.selector.table_path)
 
-        pxt.drop_dir("unit_test", if_not_exists="ignore", force=True)
-
-    def test_split_in_table_from_table(self, basic_splitter):
-        pxt.drop_dir("unit_test", force=True)
-
+    def test_split_in_table_from_table(self, descriptor, selector, vectorizer):
         src_path = "unit_test.test_split_in_table"
-        pxt.create_dir("unit_test", if_exists="ignore")
         src_table = pxt.create_table(
             src_path,
             source=[
@@ -133,23 +157,115 @@ class TestGoldSplitter:
             if_exists="replace_force",
         )
 
-        split_table = basic_splitter.split_in_table(to_split=src_table)
+        splitter = GoldSplitter(
+            sets=[
+                GoldSet(name="train", size=0.5),
+                GoldSet(name="val", size=0.3),
+                GoldSet(name="test", size=0.2),
+            ],
+            descriptor=descriptor,
+            selector=selector,
+            vectorizer=vectorizer,
+        )
 
-        splitted = basic_splitter.get_split_indices(
+        split_table = splitter.split_in_table(to_split=src_table)
+
+        splitted = splitter.get_split_indices(
             split_table,
-            selection_key=basic_splitter.selector.selection_key,
+            selection_key=splitter.selector.selection_key,
             idx_key="idx",
         )
 
-        assert len(splitted) == 2
+        assert len(splitted) == 3
         assert len(splitted["train"]) == 5
-        assert len(splitted["val"]) == 5
+        assert len(splitted["val"]) == 3
+        assert len(splitted["test"]) == 2
 
-        pxt.drop_dir("unit_test", if_not_exists="ignore", force=True)
+    def test_split_population_matches_sklearn(self, selector):
+        sample_count = 11
+        train_ratio = 0.8
+        splitter = GoldSplitter(
+            sets=[
+                GoldSet(name="train", size=train_ratio),
+                GoldSet(name="val", size=1 - train_ratio),
+            ],
+            selector=selector,
+        )
+
+        dataset = DummyDataset(
+            [
+                {
+                    "vectorized": torch.rand(4),
+                    "idx": idx,
+                    "label": "dummy",
+                }
+                for idx in range(sample_count)
+            ]
+        )
+        split_table = splitter.split_in_table(to_split=dataset)
+        split_indices = splitter.get_split_indices(
+            split_table,
+            selection_key=splitter.selector.selection_key,
+            idx_key="idx",
+        )
+        sklearn_train, sklearn_val = train_test_split(
+            range(sample_count), train_size=train_ratio, shuffle=False
+        )
+
+        assert len(split_indices["train"]) == len(sklearn_train)
+        assert len(split_indices["val"]) == len(sklearn_val)
+
+        repeated_table = splitter.split_in_table(to_split=dataset)
+        repeated_indices = splitter.get_split_indices(
+            repeated_table,
+            selection_key=splitter.selector.selection_key,
+            idx_key="idx",
+        )
+        assert repeated_indices == split_indices
+
+    def test_split_population_with_multiple_sets_failures(
+        self,
+        selector,
+    ):
+        dataset = DummyDataset(
+            [
+                {
+                    "vectorized": torch.rand(4),
+                    "idx": idx,
+                    "label": "dummy",
+                }
+                for idx in range(3)
+            ]
+        )
+
+        # failure before the last set
+        with pytest.raises(ValueError, match="Cannot select more unique data points"):
+            GoldSplitter(
+                sets=[
+                    GoldSet(name="train", size=0.9),
+                    GoldSet(name="val", size=0.05),
+                    GoldSet(name="test", size=0.025),
+                    GoldSet(name="cal", size=0.025),
+                ],
+                selector=selector,
+            ).split_in_table(
+                to_split=dataset,
+            )
+
+        # failure on the last set
+        with pytest.raises(ValueError, match="Not enough data to split among"):
+            GoldSplitter(
+                sets=[
+                    GoldSet(name="train", size=0.9),
+                    GoldSet(name="val", size=0.05),
+                    GoldSet(name="test", size=0.05),
+                ],
+                selector=selector,
+            ).split_in_table(
+                to_split=dataset,
+            )
 
     def test_split_with_label(self, descriptor, selector, vectorizer):
-        pxt.drop_dir("unit_test", force=True)
-
         sets = [
             GoldSet(name="train", size=0.5),
             GoldSet(name="val", size=0.5),
@@ -180,11 +296,8 @@ class TestGoldSplitter:
         assert len(splitted["train"]) == 5
         assert len(splitted["val"]) == 5
 
-        pxt.drop_dir("unit_test", if_not_exists="ignore", force=True)
-
+    @requires_coreax
     def test_split_with_excluded_labels(self, descriptor, vectorizer, embedder):
-        pxt.drop_dir("unit_test", force=True)
-
         sets = [
             GoldSet(name="train", size=0.5),
             GoldSet(name="val", size=0.5),
@@ -230,11 +343,7 @@ class TestGoldSplitter:
         # Only 6 samples (idx 4-9) remain after excluding idx 0-3
         assert len(splitted["train"]) + len(splitted["val"]) == 6
 
-        pxt.drop_dir("unit_test", if_not_exists="ignore", force=True)
-
     def test_duplicated_set_names(self, descriptor, selector, vectorizer):
-        pxt.drop_dir("unit_test", force=True)
-
         sets = [GoldSet(name="train", size=0.5), GoldSet(name="train", size=0.5)]
         with pytest.raises(ValueError, match="Set names must be unique"):
             GoldSplitter(
@@ -244,11 +353,7 @@ class TestGoldSplitter:
                 vectorizer=vectorizer,
             )
 
-        pxt.drop_dir("unit_test", if_not_exists="ignore", force=True)
-
     def test_not_complete_set_sizes_as_float(self, descriptor, selector, vectorizer):
-        pxt.drop_dir("unit_test", force=True)
-
         with pytest.raises(
             ValueError, match="Sampling size as float must be equal to 1.0"
         ):
@@ -259,11 +364,7 @@ class TestGoldSplitter:
                 vectorizer=vectorizer,
             )
 
-        pxt.drop_dir("unit_test", if_not_exists="ignore", force=True)
-
     def test_not_complete_set_sizes_as_int(self, descriptor, selector, vectorizer):
-        pxt.drop_dir("unit_test", force=True)
-
         gold_splitter = GoldSplitter(
             sets=[GoldSet(name="train", size=2), GoldSet(name="val", size=2)],
             descriptor=descriptor,
@@ -284,11 +385,7 @@ class TestGoldSplitter:
                 )
             )
 
-        pxt.drop_dir("unit_test", if_not_exists="ignore", force=True)
-
     def test_different_type_set_size(self, descriptor, selector, vectorizer):
-        pxt.drop_dir("unit_test", force=True)
-
         with pytest.raises(ValueError, match="All set sizes must be of the same type"):
             GoldSplitter(
                 sets=[GoldSet(name="train", size=0.5), GoldSet(name="val", size=3)],
@@ -297,10 +394,7 @@ class TestGoldSplitter:
                 vectorizer=vectorizer,
             )
 
-        pxt.drop_dir("unit_test", if_not_exists="ignore", force=True)
-
     def test_label_key_not_found(self, descriptor, selector, vectorizer):
-        pxt.drop_dir("unit_test", force=True)
         selector.label_key = "nonexistent"
         sets = [
             GoldSet(name="train", size=0.5),
@@ -325,11 +419,7 @@ class TestGoldSplitter:
                 )
             )
 
-        pxt.drop_dir("unit_test", if_not_exists="ignore", force=True)
-
     def test_set_with_small_population(self, descriptor, selector, vectorizer):
-        pxt.drop_dir("unit_test", force=True)
-
         sets = [
             GoldSet(name="train", size=0.001),
             GoldSet(name="val", size=0.999),
@@ -356,12 +446,9 @@ class TestGoldSplitter:
         assert set(splitted.keys()) == {"train", "val"}
         assert len(splitted["train"]) == 1
 
-        pxt.drop_dir("unit_test", if_not_exists="ignore", force=True)
-
     def test_class_with_small_population_failure(
         self, descriptor, selector, vectorizer
     ):
-        pxt.drop_dir("unit_test", force=True)
         selector.label_key = "label"
         sets = [
             GoldSet(name="train", size=0.0001),
@@ -388,21 +475,33 @@ class TestGoldSplitter:
                 )
             )
 
-        pxt.drop_dir("unit_test", if_not_exists="ignore", force=True)
-
     def test_max_batches(self, descriptor, selector, vectorizer):
-        pxt.drop_dir("unit_test", force=True)
-
+        descriptor.allow_existing = True
         sets = [GoldSet(name="train", size=0.5), GoldSet(name="val", size=0.5)]
         splitter = GoldSplitter(
             sets=sets,
             descriptor=descriptor,
             selector=selector,
             vectorizer=vectorizer,
+            allow_existing=False,
             max_batches=1,
         )
 
-        assert splitter.descriptor.max_batches == 1
+        assert splitter.max_batches == 1
+        assert descriptor.max_batches == 1
+        assert vectorizer.max_batches is None
+        assert selector.max_batches is None
+        assert splitter.allow_existing is False
+        assert all(
+            component.allow_existing is False
+            for component in (descriptor, vectorizer, selector)
+        )
+
+        splitter.allow_existing = True
+        assert all(
+            component.allow_existing is True
+            for component in (splitter, descriptor, vectorizer, selector)
+        )
 
         split_table = splitter.split_in_table(
             to_split=DummyDataset(
@@ -422,11 +521,13 @@ class TestGoldSplitter:
         # Only 2 items total (1 batch with batch_size=2)
         assert len(splitted["train"]) + len(splitted["val"]) == 2
 
-        pxt.drop_dir("unit_test", if_not_exists="ignore", force=True)
+        splitter.max_batches = None
+        assert all(
+            component.max_batches is None
+            for component in (splitter, descriptor, vectorizer, selector)
+        )
 
     def test_with_no_remaining_indices(self, descriptor, selector, vectorizer):
-        pxt.drop_dir("unit_test", force=True)
-
         sets = [GoldSet(name="train", size=0.5), GoldSet(name="val", size=0.5)]
         selector.max_batches = 1
         vectorizer.max_batches = 1
@@ -451,10 +552,7 @@ class TestGoldSplitter:
                 )
             )
 
-        pxt.drop_dir("unit_test", if_not_exists="ignore", force=True)
-
     def test_split_in_dataset_from_dataset(self, basic_splitter):
-        pxt.drop_dir("unit_test", force=True)
         basic_splitter.in_described_table = True
         basic_splitter.drop_table = True
         split_dataset = basic_splitter.split_in_dataset(
@@ -494,10 +592,7 @@ class TestGoldSplitter:
 
         split_dataset.keep_cache = False
 
-        pxt.drop_dir("unit_test", if_not_exists="ignore", force=True)
-
     def test_split_in_dataset_without_drop(self, basic_splitter):
-        pxt.drop_dir("unit_test", force=True)
         basic_splitter.in_described_table = True
         basic_splitter.drop_table = False
         split_dataset = basic_splitter.split_in_dataset(
@@ -524,12 +619,16 @@ class TestGoldSplitter:
 
         split_dataset.keep_cache = False
 
-        pxt.drop_dir("unit_test", if_not_exists="ignore", force=True)
-
-    def test_split_in_table_from_dataset_with_drop_table(self, basic_splitter):
-        pxt.drop_dir("unit_test", force=True)
-
-        basic_splitter.drop_table = True
+    def test_split_in_table_from_dataset_with_drop_table(
+        self, descriptor, vectorizer, selector
+    ):
+        basic_splitter = GoldSplitter(
+            sets=[GoldSet("train", 0.5), GoldSet("val", 0.5)],
+            descriptor=descriptor,
+            vectorizer=vectorizer,
+            selector=selector,
+            drop_table=True,
+        )
         basic_splitter.split_in_table(
             to_split=DummyDataset(
                 [
@@ -561,11 +660,7 @@ class TestGoldSplitter:
         with pytest.raises(pxt.Error):
             pxt.get_table(basic_splitter.vectorizer.table_path)
 
-        pxt.drop_dir("unit_test", if_not_exists="ignore", force=True)
-
     def test_split_in_table_from_dataset_with_restart(self, basic_splitter):
-        pxt.drop_dir("unit_test", force=True)
-
         dataset = DummyDataset(
             [
                 {"data": torch.rand(3, 8, 8), "idx": idx, "label": "dummy"}
@@ -590,13 +685,8 @@ class TestGoldSplitter:
         assert len(splitted["train"]) == 5
         assert len(splitted["val"]) == 5
 
-        pxt.drop_dir("unit_test", if_not_exists="ignore", force=True)
-
     def test_get_split_indices_from_table(self):
-        pxt.drop_dir("unit_test", force=True)
-
         src_path = "unit_test.test_split_in_table"
-        pxt.create_dir("unit_test", if_exists="ignore")
         split_table = pxt.create_table(
             src_path,
             source=[
@@ -621,11 +711,7 @@ class TestGoldSplitter:
             assert len(indices) == 5
             assert set_name in ["train", "val"]
 
-        pxt.drop_dir("unit_test", if_not_exists="ignore", force=True)
-
     def test_get_split_indices_from_dataset(self):
-        pxt.drop_dir("unit_test", force=True)
-
         split_dataset = DummyDataset(
             [
                 {
@@ -648,15 +734,12 @@ class TestGoldSplitter:
             assert len(indices) == 5
             assert set_name in ["train", "val"]
 
-        pxt.drop_dir("unit_test", if_not_exists="ignore", force=True)
-
+    @requires_coreax
     def test_with_descriptor_including_vectorizer(self, embedder):
-        pxt.drop_dir("unit_test", force=True)
-
         descriptor = GoldDescriptor(
             table_path="unit_test.descriptor_split",
             embedder=embedder,
-            vectorizer=TensorVectorizer(),
+            vectorizer=GoldTensorVectorizationTool(),
             description_key="vectorized",
             batch_size=2,
             collate_fn=None,
@@ -699,14 +782,30 @@ class TestGoldSplitter:
         # Only 2 items total (1 batch with batch_size=2)
         assert len(splitted["train"]) + len(splitted["val"]) == 2
 
-        pxt.drop_dir("unit_test", if_not_exists="ignore", force=True)
+    def test_without_descriptor(self, vectorizer, selector):
+        splitter = GoldSplitter(
+            sets=[GoldSet("train", 0.5), GoldSet("val", 0.5)],
+            vectorizer=vectorizer,
+            selector=selector,
+            allow_existing=False,
+            max_batches=1,
+        )
+        assert splitter.max_batches == 1
+        assert vectorizer.max_batches == 1
+        assert selector.max_batches is None
+        assert all(
+            component.allow_existing is False
+            for component in (splitter, vectorizer, selector)
+        )
 
-    def test_without_descriptor(self, basic_splitter):
-        pxt.drop_dir("unit_test", force=True)
-
-        basic_splitter.descriptor = None
-        basic_splitter.vectorizer.collate_fn = None
-        split_table = basic_splitter.split_in_table(
+        splitter.allow_existing = True
+        splitter.max_batches = None
+        assert all(
+            component.allow_existing is True and component.max_batches is None
+            for component in (splitter, vectorizer, selector)
+        )
+        splitter.vectorizer.collate_fn = None
+        split_table = splitter.split_in_table(
             to_split=DummyDataset(
                 [
                     {"embeddings": torch.rand(4, 8, 8), "idx": idx, "label": "dummy"}
@@ -714,9 +813,9 @@ class TestGoldSplitter:
                 ]
             )
         )
-        splitted = basic_splitter.get_split_indices(
+        splitted = splitter.get_split_indices(
             split_table,
-            selection_key=basic_splitter.selector.selection_key,
+            selection_key=splitter.selector.selection_key,
             idx_key="idx",
         )
 
@@ -724,14 +823,25 @@ class TestGoldSplitter:
         # Only 2 items total (1 batch with batch_size=2)
         assert len(splitted["train"]) + len(splitted["val"]) == 10
 
-        pxt.drop_dir("unit_test", if_not_exists="ignore", force=True)
+    def test_without_descriptor_nor_vectorizer(self, selector):
+        splitter = GoldSplitter(
+            sets=[GoldSet("train", 0.5), GoldSet("val", 0.5)],
+            selector=selector,
+            allow_existing=False,
+            max_batches=1,
+        )
+        assert splitter.allow_existing is False
+        assert selector.allow_existing is False
+        assert splitter.max_batches == 1
+        assert selector.max_batches == 1
 
-    def test_without_descriptor_nor_vectorizer(self, basic_splitter):
-        pxt.drop_dir("unit_test", force=True)
-
-        basic_splitter.descriptor = None
-        basic_splitter.vectorizer = None
-        split_table = basic_splitter.split_in_table(
+        splitter.allow_existing = True
+        splitter.max_batches = None
+        assert splitter.allow_existing is True
+        assert selector.allow_existing is True
+        assert splitter.max_batches is None
+        assert selector.max_batches is None
+        split_table = splitter.split_in_table(
             to_split=DummyDataset(
                 [
                     {
@@ -745,9 +855,9 @@ class TestGoldSplitter:
                 ]
             )
         )
-        splitted = basic_splitter.get_split_indices(
+        splitted = splitter.get_split_indices(
             split_table,
-            selection_key=basic_splitter.selector.selection_key,
+            selection_key=splitter.selector.selection_key,
             idx_key="idx",
         )
 
@@ -755,11 +865,7 @@ class TestGoldSplitter:
         # Only 2 items total (1 batch with batch_size=2)
         assert len(splitted["train"]) + len(splitted["val"]) == 10
 
-        pxt.drop_dir("unit_test", if_not_exists="ignore", force=True)
-
     def test_with_int_sizes(self, basic_splitter):
-        pxt.drop_dir("unit_test", force=True)
-
         basic_splitter.descriptor = None
         basic_splitter.vectorizer = None
         basic_splitter.sets = [
@@ -789,11 +895,7 @@ class TestGoldSplitter:
         assert len(splitted) == 2
         assert len(splitted["train"]) + len(splitted["val"]) == 10
 
-        pxt.drop_dir("unit_test", if_not_exists="ignore", force=True)
-
     def test_with_no_descriptor_but_in_described_table(self, selector):
-        pxt.drop_dir("unit_test", force=True)
-
         with pytest.raises(
             ValueError,
             match="in_described_table is set to True, but no descriptor is provided",
@@ -806,11 +908,7 @@ class TestGoldSplitter:
                 in_described_table=True,
             )
 
-        pxt.drop_dir("unit_test", if_not_exists="ignore", force=True)
-
     def test_with_vectorizer_but_wrong_selection_key(self, selector, vectorizer):
-        pxt.drop_dir("unit_test", force=True)
-
         vectorizer.vectorized_key = "wrong_key"
         with pytest.raises(
             ValueError, match="does not match selector's vectorized_key"
@@ -823,11 +921,7 @@ class TestGoldSplitter:
                 in_described_table=False,
             )
 
-        pxt.drop_dir("unit_test", if_not_exists="ignore", force=True)
-
     def test_with_descriptor_but_wrong_selection_key(self, selector, descriptor):
-        pxt.drop_dir("unit_test", force=True)
-
         descriptor.description_key = "wrong_key"
         with pytest.raises(
             ValueError, match="does not match selector's vectorized_key"
@@ -840,13 +934,9 @@ class TestGoldSplitter:
                 in_described_table=False,
             )
 
-        pxt.drop_dir("unit_test", if_not_exists="ignore", force=True)
-
     def test_with_descriptor_and_vectorizer_but_wrong_key(
         self, selector, descriptor, vectorizer
     ):
-        pxt.drop_dir("unit_test", force=True)
-
         descriptor.description_key = "wrong_key"
         with pytest.raises(ValueError, match="does not match vectorizer's data_key"):
             GoldSplitter(
@@ -857,11 +947,8 @@ class TestGoldSplitter:
                 in_described_table=False,
             )
 
-        pxt.drop_dir("unit_test", if_not_exists="ignore", force=True)
-
-    def test_split_with_clusterizer(self, selector):
-        pxt.drop_dir("unit_test", force=True)
-
+    @pytest.mark.parametrize("source_type", ["dataset", "table"])
+    def test_split_with_clusterizer(self, selector, source_type):
         # Build a simple vectorized table first, then let the splitter handle clustering
         sets = [GoldSet(name="train", size=0.5), GoldSet(name="val", size=0.5)]
 
@@ -895,22 +982,18 @@ class TestGoldSplitter:
                 for idx_vector in range(120)
             ]
         )
+        to_split = dataset
+        if source_type == "table":
+            to_split = pxt.create_table(
+                "unit_test.clusterizer_split_source",
+                source=[
+                    {**dataset[i], "vectorized": dataset[i]["vectorized"].numpy()}
+                    for i in range(len(dataset))
+                ],
+            )
 
-        # validate using clustering and then restart while already done
-        splitter.split_in_table(to_split=dataset)
-        split_table = splitter.split_in_table(to_split=dataset)
+        splitter.split_in_table(to_split=to_split)
 
-        splitted = splitter.get_split_indices(
-            split_table,
-            selection_key=splitter.selector.selection_key,
-            idx_key="idx",
-        )
-
-        assert set(splitted.keys()) == {"train", "val"}
-        assert len(splitted["train"]) == 15
-        assert len(splitted["val"]) == 15
-
-        # Check that the clusterizer table was created and has clusters assigned
         cluster_table = pxt.get_table(clusterizer.table_path)
         assert cluster_table.count() > 0
         distinct_clusters = [
@@ -922,7 +1005,28 @@ class TestGoldSplitter:
         # Since we requested 2 clusters, resulting cluster ids should be a subset of {0,1}
         assert set(distinct_clusters).issubset({0, 1})
 
-        pxt.drop_dir("unit_test", if_not_exists="ignore", force=True)
+        splitter.drop_table = True
+        split_table = splitter.split_in_table(to_split=to_split)
+        splitted = splitter.get_split_indices(
+            split_table,
+            selection_key=splitter.selector.selection_key,
+            idx_key="idx",
+        )
+        assert set(splitted.keys()) == {"train", "val"}
+        assert len(splitted["train"]) == 15
+        assert len(splitted["val"]) == 15
+        assert pxt.get_table(clusterizer.table_path, if_not_exists="ignore") is None
+        assert (
+            pxt.get_table(f"{clusterizer.table_path}_chunks", if_not_exists="ignore")
+            is None
+        )
+        assert split_table.count() == 120
+
+
+class TestGoldSet:
+    def test_name_cannot_be_none(self):
+        with pytest.raises(TypeError, match="name must be a non-null string"):
+            GoldSet(name=None, size=0.5)
 
 
 class TestCheckSetsValidity:
